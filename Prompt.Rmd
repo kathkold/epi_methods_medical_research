@@ -1,0 +1,139 @@
+---
+title: "Promt"
+output: html_document
+date: "2026-10-23"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+#Prompt to Chat GPT for data simulation
+
+# Simulation functions for the excercises of a PhD Course
+
+## Background and objectives
+
+I want you to help me with the development of teaching materials for a PhD course entitled **Epidemiological Methods in Medical Research**. 
+To begin with, I want you to generate R-code that allows me to simulate individual-level, register-based data in R. 
+The data should resemble the Danish administrative health register called Danish National Child Health Register, where the primary 
+reference is:
+[The Danish National Child Health Register, Andersen et al., 2023](https://www.dovepress.com/the-danish-national-child-health-register-peer-reviewed-fulltext-article-CLEP).
+
+I want you to create one R-function per data set such that I can
+conveniently call them in a targets pipeline to generate the data
+sets. All functions should have an argument sample_size and an argument
+administrative_censoring which defaults to as.Date("2025-12-31"). 
+Ensure that identifiers `cpr` are unique, consistent and can be used to link
+all datasets. 
+The simulated data should respect the historical coverage of the
+Danish National Child Health Register, which was established in 2009
+and achieved more consistent nationwide reporting
+from 2012. 
+Consequently, older birth cohorts may have childhood
+measurements available only from later childhood or adolescence. Below
+are instructions for the data sets. Additional administrative
+variables should be included if needed to resemble the Danish National
+registers (see also
+https://danmarksdatavindue.dk/DDVDatasafari/#/registers).
+
+## Population dataset
+
+One row per individual, containing:
+
+- `cpr`: Unique, fictional personal identifier
+- `birth_date`: Date of birth
+- `sex`: Biological sex
+- `municipality`: Municipality of residence
+- `region`: Region of residence
+
+### Childhood anthropometric measurements
+
+Simulate longitudinal height and weight measurements (multiple rows
+per person) covering childhood and adolescence, approximately ages
+0-17 years. Reproduce the variables described in the Measurements
+dataset of Andersen et al., including:
+
+- `cpr` 
+- Measurement date (`DATE`)
+- Weight in grams (`VAEGT_GRAM`)
+- Height in centimetres (`HOEJDE_CM`)
+- Age- and sex-specific BMI category code (`BMIKATEGORIKODE`)
+- BMI category label (`BMIKATEGORINAVN`)
+
+School-group codes and names are not necessary.
+
+The simulated anthropometric measurements must follow biologically plausible childhood growth patterns.
+
+Specifically, you should do a quick search of growth modelling and
+make sure that the function generates data that obey the following:
+
+- Height should generally increase throughout childhood, with age- and sex-specific growth patterns and pubertal growth spurts.
+- Weight should increase with age, including realistic variation related to height, sex and adiposity.
+- BMI should develop plausibly across childhood, including the typical changes during infancy and early childhood.
+- Measurements within the same child should be correlated, such that children who are relatively tall or heavy at one age tend to remain relatively tall or heavy at later ages.
+
+The distribution of measurement times should resemble the real register (Andersen et al).
+
+Include:
+
+- Irregular measurement intervals
+- Differences in measurement frequency across childhood
+- Some children with only one measurement
+- Others with several measurements
+- Different levels of completeness across ages and calendar years
+
+Measurement timing should reflect the general structure of routine Danish child health examinations.
+
+Avoid generating perfectly regular annual observations for all children.
+
+### smoking and breastfeeding
+The paper Andersen et al also describes separate smoking and breastfeeding
+datasets. These should become separate functions.
+
+### Adult weight measurements
+
+A function that mimics a cross-sectional survey among the people who have data in the register at approximately age 25.
+Variables should include:
+
+- `cpr`
+- `measurement_date`
+- `weight_kg`
+- `height_cm`
+- `bmi`
+- `weight_status`
+
+The function should have an argument `survey_date` and an argument `selected` which allows me to control how many % of the
+people eligible for an age-25 measurement are contributing to the survey and a formula valued argument `reason_not_selected` 
+which allows me to control why eligible people are not selected.
+Hence, the measurements should represent selective healthcare-based recording
+rather than random population examinations and the probability of
+having a measurement may depend on characteristics such as sex, weight
+status or healthcare-related factors.
+
+Adult BMI should be correlated with the sequence of childhood BMI but
+with realistic variation which is explained and in the simulation
+function controlled by unmeasured variables/time-processes.
+
+## dates of emigration and death 
+
+look at the data at statistikbanken.dk and generate a realistic amount
+of emigration and death dates for the population in separate data sets
+
+## Internal consistency
+
+Ensure that:
+
+- Dates of measurements occur after birth.
+- Dates of measurement never exceed the snapshot cutoff.
+- No healthcare measurements occur after death or during periods of emigration.
+- Age is calculated correctly from birth date and measurement date.
+- Adult measurements occur at approximately age 25 and only for eligible birth cohorts.
+- The same identifiers are used consistently across all datasets.
+
+
+Provide:
+
+1. Complete, well-commented R simulation code.
+2. A `targets` pipeline which calls these functions
+
