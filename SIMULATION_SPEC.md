@@ -1,57 +1,43 @@
-# Agreed specification - PhD epidemiology simulated registers (revised October 2026)
+# Approved teaching simulation specification — revision for new prompt
 
-## Goal
+## Purpose
+- Individual-level, linked synthetic datasets modeled on the Danish National Child Health Register (historical Andersen et al. 2023 layout).
+- Epidemiological Methods in Medical Research PhD teaching: `data.table`, data cleaning, descriptive plots, simple regression, and `targets`. No repeated-measures regression or causal inference required.
+- One data-generation function **per dataset**. All have `sample_size` and `administrative_censoring=as.Date("2025-12-31")` arguments. All share a single master population rather than independently sampling IDs.
 
-Reproducible `data.table` R simulation of synthetic Danish-style linked register data for **data cleaning, descriptive plots and simple regression**. Use one consistent synthetic cohort throughout the course and provide a minimal `targets` pipeline. **Repeated-measures regression and causal inference are not course objectives.**
+## Data generated
+1. Population — fake `cpr`, DOB, sex, synthetic municipality, real Danish region labels.
+2. Child measurements — repeated dates (2009–2025), height cm, weight grams, IOTF BMI category code/name, historical common background columns, observation setting. Errors, duplicates, and missing records are included.
+3. Smoking — one record/child, passive smoking category 0 exposed / 1 not exposed / 2 unknown, separate function.
+4. Breastfeeding — one record/child who initiates and is recorded, days to end of exclusive breastfeeding; separate function.
+5. Adult weight — selected cross-sectional survey at approximately 25 years, with `survey_date`, `selected`, and `reason_not_selected` formula.
+6. Emigrations — provisional date followed by first-event reconciliation; final date and CPR.
+7. Deaths — death date and CPR only if death precedes candidate emigration.
+8. Latent traits and instructor-only error/selection audits; NOT public datasets.
 
-## Population and time
+## Biological simulation
+- Infancy weight and length growth, pubertal height spurt, early BMI peak and adiposity rebound. Persistent person effects and varying pubertal tempo.
+- Curves are illustrative and not calibrated to Danish/WHO percentiles; classifications are based on the included age/sex-specific IOTF cutoff table for ages 2 to under 18.
+- Adult BMI follows a persistent childhood component plus new unmeasured adult lifestyle and random adiposity changes, yielding imperfect tracking.
 
-- Default `n = 50,000` (may be reduced to 20,000 or increased for exercises).
-- Birth years 1995 through 2025 (uniformly sampled for teaching, not a reproduction of Danish cohort sizes).
-- **Historic snapshot: 31 December 2025** (adjustable, no future-dated records).
-- National Child Health Register-style measurements begin no earlier than **1 January 2009**; reporting before 2012 less complete, and reporting after 2017 moderately reduced (assumed values for later years).
-- Age-25 status can be observed for older cohorts. These people cannot also have infant/age-6 child-health observations within this window. The adult BMI linkage exercise should use adolescent BMI at ~12-17 years.
+## Observational design
+- Default 1995–2025 birth years; all public dates censored by administrative cutoff.
+- Children born earlier than 2009 have no measurement before registry creation; pre-2012 reporting incomplete; reporting falls somewhat after 2017.
+- Survey date defaults to 2025-06-30; eligible children have register measurements and are alive/resident and ages 24.5–25.5 on that day. Exactly `round(selected*n_eligible)` are observed.
+- Selection formula is a one-sided model-matrix construction: higher standardized model score increases chance of **nonselection**. With `~1` or strength 0, selection is approximately random.
+- Emigration is permanent in the model. The pipeline resolves independent candidate dates: death after emigration is unobserved, and emigration after death is discarded; no measurements on/after emigration or death. Events are age/sex-specific first-event hazards. Rates are transparent teaching approximations rather than fully calibrated official 2025 event rates.
 
-## Datasets
+## Data quality
+- Long-format irregular child observations, some children entirely absent, capture variation by municipality and calendar year, occasional missing heights/weights, numeric digit errors, copied heights/weights, inconsistent categories and duplicate rows.
+- Instructor audit identifies errors; student file includes only recorded data.
+- No deliberately broken DOB/date/CPR links: the main teaching goal includes both real-world data entry errors and a logically coherent longitudinal event history.
 
-1. `population`: one `cpr` per person, `birth_date`, `sex`, fictitious `municipality`, `region`.
-2. `child_measurements`: repeated, irregular records containing original-style dates, weight grams, height cm, sex, DOB, municipality/region code and name, age in years/months, IOTF BMI code and label. No school code, name or school-group fields. A `source` column denotes simulated measurement setting.
-3. `parental_education`: auxiliary fictitious linked register with low/medium/high education, useful for joins and simple regression.
-4. `adult_weight`: one selective observed weight/BMI/height/weight status at approximately age 25 among ~80% of *eligible* people. Probability of measurement relates to latent BMI, sex and education.
-5. `emigrations`: `cpr`, `emigration_date`.
-6. `deaths`: `cpr`, `death_date`.
+## Output and access
+- Use `_targets.R`, which calls each simulator separately, validates all tables, and saves the synthetic datasets as `data/students/{name}.{rds,csv}`.
+- Latent factors, child measurement error audit, age-25 selection audit and validation report are stored in `data/instructor/`.
+- `reference/event_rates_teaching.csv` and `reference/iotf_cutoffs.csv` are file targets so updates invalidate downstream simulations appropriately. The `emigration_candidates` target is instructor-internal; the student-facing `emigrations` target is produced by `finalize_emigrations(emigration_candidates, deaths)`.
 
-Emigration and death are mutually exclusive as **first transitions** while resident; no simulated measurement occurs after either. Some children never enter the anthropometry table.
-
-## Realistic growth and BMI classification
-
-- Height and BMI use age/sex-specific **illustrative** means and SDs and individual correlated random effects, with temporary puberty shift. Height and weight rise plausibly on average.
-- Height is rounded to 0.5 cm; weight to 10 g. Small instrument noise precedes data-entry errors.
-- Child BMI categories (underweight, normal, overweight, obesity) are computed using **Cole and Lobstein (2012) IOTF** age- and sex-specific cutoff curves; the adult-equivalent thresholds at age 18 are 18.5, 25 and 30 kg/m2. The simulation interpolates the half-year reference between ages 2 and 18.
-- For ages younger than two years BMI category is `NA`.
-- Codes 1-4 are **synthetic teaching codes** and not asserted to be the official register dictionary.
-
-## Incompleteness, selection and data cleaning
-
-- Capture varies by visit/setting, calendar year, municipality (one municipality with technical underreporting), and modestly by parental education. Selection can be discussed but need not be modeled statistically.
-- Introduce ~0.6% altered height/weight entries, ~0.4% missing values per field, ~0.8% duplicated rows and ~0.2% altered category codes among eligible rows. Parameters are adjustable; combined errors may overlap. These are exercise rates rather than paper-based estimates.
-- Errors include misplaced digits, copying height as weight, abrupt 12-cm lower height, item missingness and category disagreements. Clean measurements and flags are provided only to instructors.
-- Some older/younger cohorts have sparse child measurements because no historical opportunity is observable before 2009 or after 2025. Do not force everyone to have a complete childhood trajectory.
-
-## Time-to-event data
-
-- Death/emigration follow age-specific piecewise constant event rates through the 2025 snapshot. Infant mortality higher, childhood mortality low. Parameter defaults preserve roughly realistic magnitude, **not validated Danish cohort-specific annual rates**.
-- Aalen-Johansen can be used to teach competing *first recorded transitions* (domestic death/emigration). Emigration is a censoring event for total-mortality targets, and should not automatically be interpreted as a cause of death.
-- Do not increase the mortality hazard just to secure statistical power.
-
-## Deliverables
-
-- R generator, validator and exporters (`.csv` and `.rds`).
-- Data dictionary.
-- Instructor-only population truth, clean measurement table and row-level audit.
-- `targets` pipeline showing generation, joins, BMI calculation and regression.
-- Validation checks for linkages, chronological order, age-25 eligibility, historical cutoff, duplicate and error counts, and approximate selection probability.
-
-## Known simplifications
-
-The source register also contains smoking, breastfeeding, school-level variables and (in an archive dictionary) a distinct SST BMI category; these are not simulated in this **anthropometry-focused** exercise. `OPRETTELSESDATO`, age and sex/municipality/region code/name variables are retained for register realism. Municipality codes and numeric category codes are synthetic; there is no claim of validation against Danish reference growth curves or actual migration/emigration hazards.
+## Remaining intentional simplifications
+- No migration back into Denmark or multiple exits; no cross-calendar changes in death hazards.
+- Municipalities have fictional S-prefixed codes. Historical variables are represented, not literal Danish official code lists or the 2026 restructured BDB schema.
+- Real Denmark-wide death/emigration event rates would require age/sex/year-specific person-years from StatBank for an exact calibration. The included values are plausible approximations for teaching.

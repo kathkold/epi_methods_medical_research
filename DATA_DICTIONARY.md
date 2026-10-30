@@ -1,76 +1,85 @@
-# Data dictionary (synthetic; all identifiers fictitious)
+# Data dictionary — student-facing output
 
-## population (one row per person)
+Each `cpr` is an intentionally **invalid synthetic** ID (format `SIM000000001`), which is stable across tables. R `Date` columns are preserved in `.rds` files; parse them after CSV import as needed.
 
-| Variable | Type | Description |
-|---|---|---|
-| `cpr` | character | Unique `SIM########`, **not** a real CPR number |
-| `birth_date` | Date | Date of birth |
-| `sex` | character | `F` or `M` |
-| `municipality` | character | Fictional residence code `M001`-`M025` |
-| `region` | character | One of five named Danish-style regions; residence is treated as fixed |
+## population — one row/person
+| Column | Meaning |
+|---|---|
+| `cpr` | Stable synthetic ID, character |
+| `birth_date` | Date of birth (Date) |
+| `sex` | `F` or `M`, biological sex (illustrative) |
+| `municipality` | Synthetic municipality code `S001`–`S025` (not official) |
+| `municipality_name` | Fictional municipality label |
+| `region` | One of the five actual Danish region labels |
+| `region_code` | Corresponding Danish region identifier (1081–1085) |
 
-## child_measurements (zero or more rows per person)
+## child_measurements — repeated rows/person
+| Column | Meaning |
+|---|---|
+| `cpr` | Child ID |
+| `DATE` | Measurement date, from 2009 onward |
+| `OPRETTELSESDATO` | Simulated date record entered in register, on/after `DATE` |
+| `FOEDSELSDATO` | DOB, redundant registry-style field |
+| `ALDER_AAR` | Completed calendar years at measurement |
+| `ALDER_MAANED` | Completed calendar months at measurement |
+| `KOENSKODE` / `KOENSNAVN` | `1` Boy / `2` Girl (teaching coding) |
+| `KOMMUNEKODE` / `KOMMUNENAVN` | Synthetic municipality code/name |
+| `REGIONSKODE` / `REGIONSNAVN` | Region code/name |
+| `VAEGT_GRAM` | Measured weight in **grams**, possibly erroneous or NA |
+| `HOEJDE_CM` | Measured height/length in **centimeters**, usually 0.5 cm precision; occasionally erroneous or NA |
+| `BMIKATEGORIKODE` | 1=underweight, 2=normal, 3=overweight, 4=obesity. NA if younger than 2. These are **teaching codes** |
+| `BMIKATEGORINAVN` | Text category of IOTF classification |
+| `MEASUREMENT_SETTING` | `Health nurse`, `GP/health nurse`, or `School nurse` |
 
-| Variable | Type | Description |
-|---|---|---|
-| `cpr` | character | Foreign key to `population` |
-| `DATE` | Date | Actual day of the child-health height/weight measurement |
-| `OPRETTELSESDATO` | Date | Date of record creation; no earlier than measurement and not later than snapshot |
-| `FOEDSELSDATO` | Date | Child's date of birth (repeat on every row) |
-| `ALDER_AAR` | integer/numeric | Completed age in years (approximation via elapsed days / 365.25) |
-| `ALDER_MAANED` | integer | Completed age in months (calendar month/day calculation) |
-| `KOENSKODE` | integer | 1=Boy, 2=Girl (teaching mapping) |
-| `KOENSNAVN` | character | `Boy` / `Girl` |
-| `KOMMUNEKODE` | character | Fictitious municipality code |
-| `KOMMUNENAVN` | character | Fictitious municipality name |
-| `REGIONSKODE` | character | Fictitious region code R1-R5 |
-| `REGIONSNAVN` | character | Region name |
-| `HOEJDE_CM` | numeric | Height in cm, rounded to 0.5 cm before errors |
-| `VAEGT_GRAM` | integer | Weight in grams, rounded to 10 g before errors |
-| `BMIKATEGORIKODE` | integer | **Synthetic** category code 1=underweight; 2=normal weight; 3=overweight; 4=obesity. Not an official DK code dictionary. Missing before age two |
-| `BMIKATEGORINAVN` | character | `Underweight`, `Normal weight`, `Overweight`, `Obesity`; missing before age two |
-| `source` | character | **Additional educational field**, `health_nurse`, `gp_or_nurse`, or `school_nurse`; setting inferred by offered visit (not a direct official variable) |
+Records may be duplicated exactly; deliberate entry errors can produce disagreement with BMI recalculated from recorded measurements. IOTF threshold values vary continuously with age (interpolated from half-yearly values).
 
-The IOTF categories use age- and sex-specific body mass index cutoffs and may **disagree with height/weight** after deliberately injected errors. It is intentional that the table contains exactly duplicated records and impossible values.
+## smoking — one row/registered child
+Historical register-like columns: `cpr`, `DATE` (assessment), `FOEDSELSDATO`, `KOENSKODE`, `KOENSNAVN`, `KOMMUNEKODE`, `KOMMUNENAVN`, `REGIONSKODE`, `REGIONSNAVN`.
 
-## parental_education (one row per person)
+| Column | Meaning |
+|---|---|
+| `PASSIVRYGNINGKODE` | **0 = exposed** to indoor tobacco smoke; **1 = not exposed**; **2 = unknown** |
+| `PASSIVRYGNINGNAVN` | `Exposed`, `Not exposed`, `Unknown` |
 
-| Variable | Type | Description |
-|---|---|---|
-| `cpr` | character | Foreign key |
-| `parent_education` | character | `Low`, `Medium`, `High` |
+**Unknown (code 2) is distinct from having no row in the table.**
 
-This is a **fictional auxiliary linkage**; it is not part of the actual child health measurement table.
+## breastfeeding — one row/registered child
+Historical common columns: `cpr`, `FOEDSELSDATO`, `KOENSKODE`, `KOENSNAVN`, `KOMMUNEKODE`, `KOMMUNENAVN`, `REGIONSKODE`, `REGIONSNAVN`.
 
-## adult_weight (selected, one row per eligible measured person)
+| Column | Meaning |
+|---|---|
+| `DATOSTOPPET` | Date exclusive breastfeeding reportedly ended |
+| `VARIGHED_DAGE` | Duration of exclusive breastfeeding in completed days; usually 1–365; occasional 0 |
 
-| Variable | Type | Description |
-|---|---|---|
-| `cpr` | character | Foreign key |
-| `measurement_date` | Date | Measurement near 25th birthday |
-| `height_cm` | numeric | Adult measured height in cm |
-| `weight_kg` | numeric | Adult measured weight in kg |
-| `bmi` | numeric | Weight/height squared, rounded to 1 decimal |
-| `weight_status` | character | Adult categories: underweight <18.5, normal [18.5,25), overweight [25,30), obesity >=30 |
+Absence from this table does not imply zero duration or no breastfeeding.
 
-Approximately 80% of those **eligible** (alive, resident, at least approximately age 25 by snapshot) are recorded, not 80% of the entire population. Recording is selective.
+## adult_weight — one row/selected age-25 respondent
+| Column | Meaning |
+|---|---|
+| `cpr` | Person ID, previously represented in child register |
+| `measurement_date` | Date of cross-sectional age-25 survey |
+| `weight_kg` | Adult measured weight in kilograms |
+| `height_cm` | Adult measured height in centimeters |
+| `bmi` | Adult measured BMI kg/m², rounded to 0.1 |
+| `weight_status` | `Underweight` (<18.5), `Normal weight` (18.5–<25), `Overweight` (25–<30), `Obesity` (>=30) |
 
-## emigrations and deaths
+## emigrations and deaths — one row/event
+| Dataset | Columns |
+|---|---|
+| `emigrations` | `cpr`, `emigration_date` |
+| `deaths` | `cpr`, `death_date` |
 
-| Dataset | Columns | Description |
-|---|---|---|
-| `emigrations` | `cpr`, `emigration_date` | First emigration from simulated domestic observation before cutoff |
-| `deaths` | `cpr`, `death_date` | First recorded domestic all-cause death before cutoff |
+No person has both event types in the generated Danish resident follow-up. The pipeline first generates candidate emigration dates, retains deaths occurring before candidate emigration, then removes candidate emigrations after death. Emigration is permanent and subsequent foreign death is not observed. Both events are first events, not exact competing biological causes of death.
 
-A person has at most one of these two first-transition records in this simplified simulation. Events are only recorded through 2025-12-31.
+## Instructor-only files
 
-## Instructor-only tables
+- `latent_traits.rds`: `cpr`, `socioeconomic_z`, `height_z`, `bmi_stable_z`, `early_z`, `adolescent_z`, `timing_shift`, `adult_lifestyle_z`, `adult_random_change`, `healthcare_need`.
+- `measurement_audit.rds`: same row order as student measurements (`student_row_number`), original source record ID, true height/weight/BMI, and intentionally injected error/duplicate flags.
+- `adult_selection_audit.rds`: one row per age-25 eligible person, with `was_selected`, preselection BMI, and relative nonselection score; this is the source of the missing-not-at-random survey mechanism.
+- `validation_summary.csv`: counts and simple linkage/data-quality diagnostics.
 
-- `teacher_truth`: latent body-size effects, population selection variables, actual first events, adult date, `eligible_for_adult`, `adult_measurement_prob`, `adult_observed`, `latent_bmi_at_25`.
-- `teacher_clean_measurements`: same student fields *before error injection*, plus `source_measurement_id`.
-- `teacher_record_audit`: `row_in_student_file` maps **exactly** to the 1-based CSV/RDS row position; `source_measurement_id` maps to clean measurement, including duplicates; height/weight errors, category error, missingness flags, `is_duplicate`, and underlying true growth values.
+## Data-format caveats
 
-## References
-
-Andersen et al. (2023), doi:10.2147/CLEP.S423587; Cole & Lobstein (2012), doi:10.1111/j.2047-6310.2012.00064.x. `reference/iotf_cutoffs.csv` uses international age/sex cutoffs; codes are chosen for the course.
+- CSV date columns may need parsing as Date with `as.Date()`; RDS preserves types.
+- `municipality` and `region` are stored at an illustrative single residence, not a full residential address history.
+- Common register-style code and text columns are supplied, but not an official copy of the Danish variable code tables.

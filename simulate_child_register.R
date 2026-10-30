@@ -1,559 +1,914 @@
-# Synthetic Danish-style child health register for teaching.
-# Uses data.table; synthetic IDs and municipality codes are NOT official.
-# References: Andersen et al. (2023), doi:10.2147/CLEP.S423587;
-# Cole & Lobstein (2012), doi:10.1111/j.2047-6310.2012.00064.x.
-# Source this file from the project directory.
+# Synthetic Danish-style child register datasets for teaching (NOT real CPR data).
+# R >= 4.1; dependency: data.table. No network access is needed to simulate.
+# Source this script from the package root: source("simulate_child_register.R")
+#
+# Data sources and modeling references are documented in README.md.
+# All register functions accept sample_size and administrative_censoring.
+# IMPORTANT: functions share the SAME population; never independently draw
+# sample_size children in each register or their CPRs would not be linkable.
 
 if (!requireNamespace("data.table", quietly = TRUE)) {
-  stop("Install data.table first: install.packages('data.table')")
-}
-suppressPackageStartupMessages(library(data.table))
-
-.start_of_register <- as.Date("2009-01-01")
-
-.sex_curve <- function(age, sex, knots, female, male) {
-  out <- rep(NA_real_, length(age))
-  f <- which(sex == "F" & !is.na(age))
-  m <- which(sex == "M" & !is.na(age))
-  if (length(f)) out[f] <- approx(knots, female, xout = age[f], rule = 2)$y
-  if (length(m)) out[m] <- approx(knots, male, xout = age[m], rule = 2)$y
-  out
+  stop("Please install data.table: install.packages('data.table')")
 }
 
-# Height and BMI means are invented teaching curves, NOT growth references.
-.growth_knots <- c(0, .1, .25, .5, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 17, 25, 31)
-.height_f <- c(49.1, 54.5, 59.5, 65.8, 74.1, 86.6, 95, 102.5,
-               115.5, 127, 138, 150.7, 160.3, 163, 163.5, 164.5, 164.5)
-.height_m <- c(49.9, 55.3, 61.1, 67.6, 75.7, 87.8, 96.1, 103.4,
-               116.4, 128, 138.5, 149.5, 163.1, 173, 175.1, 177.1, 177.1)
-.bmi_f <- c(13.5, 15.3, 16.8, 17.4, 17.2, 16.5, 16, 15.7,
-            15.6, 16, 16.9, 18.2, 19.6, 21, 21.5, 23.6, 23.7)
-.bmi_m <- c(13.6, 15.4, 17, 17.7, 17.3, 16.6, 16.1, 15.9,
-            15.8, 16.2, 17, 18.3, 19.8, 21.1, 21.6, 24, 24.1)
+# ------------------------------ Internal helpers ---------------------------
 
-.height_at_age <- function(age, sex, height_z, puberty_shift) {
-  ref <- .sex_curve(age, sex, .growth_knots, .height_f, .height_m)
-  sd <- approx(c(0, 1, 6, 12, 17, 25, 31),
-               c(1.9, 2.8, 4.4, 5.5, 6.5, 7, 7), xout = age, rule = 2)$y
-  # Temporary pubertal timing differences fade by young adulthood.
-  pmax(40, ref + sd * height_z +
-         puberty_shift * exp(-.5 * ((age - 12.5) / 2.8)^2))
-}
-
-.bmi_at_age <- function(age, sex, bmi_z, early_bmi_z,
-                        adolescent_bmi_z, growth_phase) {
-  ref <- .sex_curve(age, sex, .growth_knots, .bmi_f, .bmi_m)
-  sd <- approx(c(0, 1, 2, 6, 10, 14, 17, 25, 31),
-               c(1, 1.2, 1.2, 1.7, 2, 2.8, 3.3, 4.1, 4.1),
-               xout = age, rule = 2)$y
-  z <- 0.80 * bmi_z + 0.32 * early_bmi_z * exp(-age / 4) +
-    0.25 * adolescent_bmi_z * (1 - exp(-age / 8))
-  pmax(10, ref + sd * z + 0.10 * sin(1.3 * age + growth_phase))
-}
-
-# First crossing of a piecewise-constant age-specific hazard; returns age.
-# Independently sample times to death/emigration, then retain the FIRST event.
-.event_age <- function(age_breaks, annual_rates, individual_multiplier) {
-  n <- length(individual_multiplier)
-  threshold <- -log(stats::runif(n))
-  result <- rep(Inf, n)
-  for (j in seq_len(length(age_breaks) - 1L)) {
-    alive <- which(is.infinite(result))
-    if (!length(alive)) break
-    rate <- annual_rates[j] * individual_multiplier[alive]
-    duration <- age_breaks[j + 1L] - age_breaks[j]
-    crosses <- threshold[alive] <= rate * duration
-    if (any(crosses)) {
-      ii <- alive[crosses]
-      result[ii] <- age_breaks[j] + threshold[ii] / rate[crosses]
+.assert_inputs <- function(sample_size, administrative_censoring, population = NULL) {
+  if (length(sample_size) != 1L || is.na(sample_size) ||
+      !is.numeric(sample_size) || sample_size < 1L ||
+      sample_size != as.integer(sample_size)) {
+    stop("sample_size must be a positive integer")
+  }
+  if (!inherits(administrative_censoring, "Date") ||
+      length(administrative_censoring) != 1L ||
+      is.na(administrative_censoring)) {
+    stop("administrative_censoring must be a single Date")
+  }
+  if (!is.null(population)) {
+    if (!data.table::is.data.table(population) && !is.data.frame(population)) {
+      stop("population must be a data.frame or data.table")
     }
-    if (any(!crosses)) {
-      ii <- alive[!crosses]
-      threshold[ii] <- threshold[ii] - rate[!crosses] * duration
+    if (!all(c("cpr", "birth_date", "sex", "municipality", "region") %in%
+             names(population))) stop("Required population columns are missing")
+    if (nrow(population) != sample_size) {
+      stop("sample_size must equal nrow(population), so CPRs remain linked")
+    }
+    if (anyDuplicated(population$cpr)) stop("CPRs in population must be unique")
+    if (any(population$birth_date > administrative_censoring)) {
+      stop("Population contains births after administrative_censoring")
     }
   }
-  result
+  invisible(TRUE)
 }
 
-.read_iotf <- function(path) {
-  if (!file.exists(path)) {
-    stop("Missing IOTF reference CSV: ", path,
-         ". Run from the project directory or set iotf_reference_file.")
+.read_rates <- function(path) {
+  if (!file.exists(path)) stop("Rate reference file does not exist: ", path)
+  x <- data.table::fread(path)
+  expected <- c("age_from", "age_to", "death_female", "death_male",
+                "emigration_female", "emigration_male")
+  if (!all(expected %in% names(x))) stop("Rate reference file has missing columns")
+  data.table::setorder(x, age_from)
+  if (any(x$age_to <= x$age_from) ||
+      any(head(x$age_to, -1L) != tail(x$age_from, -1L)) ||
+      x$age_from[1L] != 0 || any(as.matrix(x[, ..expected]) < 0)) {
+    stop("Invalid/noncontiguous age intervals or negative event rates")
   }
-  dt <- fread(path)
-  stopifnot(all(c("age_years", "sex", "underweight", "overweight", "obesity") %in% names(dt)),
-            nrow(dt) == 66L,
-            all(dt$sex %in% c("F", "M")),
-            all(dt$underweight < dt$overweight),
-            all(dt$overweight < dt$obesity))
-  setorder(dt, sex, age_years)
-  for (s in c("F", "M")) {
-    stopifnot(isTRUE(all.equal(dt[sex == s, age_years], seq(2, 18, .5))))
-  }
-  dt
+  x
 }
 
-# IOTF reference: valid from the SECOND birthday until age 18 (exclusive here).
-# Category codes 1:4 are teaching codes, not validated official DK codes.
-.classify_iotf <- function(bmi, age, sex, ref) {
-  result <- rep(NA_integer_, length(bmi))
-  eligible <- is.finite(bmi) & is.finite(age) &
-    age >= 2 & age < 18 & sex %in% c("F", "M")
-  for (s in c("F", "M")) {
-    idx <- which(eligible & sex == s)
-    if (!length(idx)) next
-    r <- ref[sex == s]
-    under <- approx(r$age_years, r$underweight, xout = age[idx])$y
-    over <- approx(r$age_years, r$overweight, xout = age[idx])$y
-    obese <- approx(r$age_years, r$obesity, xout = age[idx])$y
-    result[idx] <- 1L + as.integer(bmi[idx] >= under) +
-      as.integer(bmi[idx] >= over) + as.integer(bmi[idx] >= obese)
+# Simulate event age from a piecewise-constant hazard (in years^-1).
+# Rates are sex-specific. For rates = 0, event time is Inf, not a forced event.
+.draw_event_age <- function(age_from, age_to, annual_rate, multiplier) {
+  n <- length(multiplier)
+  remaining_hazard <- stats::rexp(n)
+  event_age <- rep(Inf, n)
+  for (j in seq_along(age_from)) {
+    at_risk <- which(is.infinite(event_age))
+    if (!length(at_risk)) break
+    rate <- annual_rate[j] * multiplier[at_risk]
+    interval <- age_to[j] - age_from[j]
+    crossed <- rate > 0 & remaining_hazard[at_risk] <= rate * interval
+    if (any(crossed)) {
+      ii <- at_risk[crossed]
+      event_age[ii] <- age_from[j] + remaining_hazard[ii] / rate[crossed]
+    }
+    if (any(!crossed)) {
+      ii <- at_risk[!crossed]
+      remaining_hazard[ii] <- remaining_hazard[ii] - rate[!crossed] * interval
+    }
   }
-  labels <- c("Underweight", "Normal weight", "Overweight", "Obesity")
-  list(code = result, label = labels[result])
+  event_age
 }
 
-# Main simulation. About 80% of adult-eligible, resident, surviving people are
-# measured. The 80% is a deliberate exercise parameter, NOT a healthcare rate.
-simulate_child_register <- function(
-    n = 50000L,
-    seed = 2026L,
-    birth_years = 1995:2025,
-    snapshot_cutoff = as.Date("2025-12-31"),
-    register_start = .start_of_register,
-    adult_measurement_prob = 0.80,
-    mortality_multiplier = 1,
-    emigration_multiplier = 1,
-    height_weight_error_rate = 0.006,
-    missing_item_rate = 0.004,
-    duplicate_rate = 0.008,
-    category_error_rate = 0.002,
-    iotf_reference_file = "reference/iotf_cutoffs.csv",
-    add_data_errors = TRUE) {
-
-  stopifnot(length(n) == 1L, n >= 100L, n == as.integer(n),
-            is.finite(seed), length(seed) == 1L,
-            length(birth_years) >= 1L, all(birth_years >= 1900L),
-            inherits(snapshot_cutoff, "Date"), inherits(register_start, "Date"),
-            snapshot_cutoff >= register_start,
-            all(birth_years <= as.integer(format(snapshot_cutoff, "%Y"))),
-            length(adult_measurement_prob) == 1L,
-            adult_measurement_prob > 0, adult_measurement_prob < 1,
-            mortality_multiplier >= 0, emigration_multiplier >= 0,
-            all(c(height_weight_error_rate, missing_item_rate,
-                  duplicate_rate, category_error_rate) >= 0),
-            all(c(height_weight_error_rate, missing_item_rate,
-                  duplicate_rate, category_error_rate) < 1))
-  set.seed(seed)
-  n <- as.integer(n)
-  ref <- .read_iotf(iotf_reference_file)
-
-  # Synthetic population; older birth cohorts enable observed age-25 outcomes.
-  years <- sample(birth_years, size = n, replace = TRUE)
-  start <- as.Date(sprintf("%04d-01-01", years))
-  end <- as.Date(sprintf("%04d-01-01", years + 1L))
-  dob <- start + floor(runif(n) * as.numeric(end - start))
-  muni_index <- sample.int(25L, n, replace = TRUE)
-  regions <- c("Capital", "Zealand", "Southern Denmark", "Central Denmark", "North Denmark")
-  educ <- sample(c("Low", "Medium", "High"), n, TRUE, prob = c(.22, .42, .36))
-
-  people <- data.table(
-    cpr = sprintf("SIM%08d", seq_len(n)),
-    birth_date = dob,
-    sex = sample(c("F", "M"), n, replace = TRUE),
-    municipality = sprintf("M%03d", muni_index),
-    municipality_name = sprintf("Synthetic municipality %02d", muni_index),
-    region_code = sprintf("R%d", (muni_index - 1L) %/% 5L + 1L),
-    region = regions[(muni_index - 1L) %/% 5L + 1L],
-    parent_education = educ
-  )
-
-  people[, `:=`(
-    height_z = rnorm(.N),
-    early_bmi_z = rnorm(.N),
-    adolescent_bmi_z = rnorm(.N),
-    growth_phase = runif(.N, 0, 2 * pi),
-    puberty_shift = rnorm(.N, 0, 1.2)
-  )]
-  people[, bmi_z := rnorm(.N) + fcase(
-    parent_education == "Low", .25,
-    parent_education == "Medium", .08,
-    default = -.10
-  )]
-
-  # Age-specific annual cause-specific rates (TEACHING APPROXIMATIONS only).
-  # Infant mortality is much higher than during school years; mortality rises
-  # again during adolescence. Do not multiply rates to create more events.
-  breaks <- c(0, 1, 5, 10, 15, 20, 25, 30, 35)
-  death_m <- c(.0029, .00015, .000075, .000050, .00017, .00032, .00038, .00048)
-  death_f <- c(.0024, .00012, .000040, .000040, .00009, .00013, .00016, .00024)
-  move_rates <- c(.004, .006, .006, .007, .010, .014, .012, .010)
-  # One piecewise draw per sex group, with age-dependent sex-specific hazard.
-  t_death <- rep(Inf, n)
-  for (s in c("M", "F")) {
-    id <- which(people$sex == s)
-    rate <- if (s == "M") death_m else death_f
-    # Rate vectors already account for sex; only education multiplier here.
-    mod <- ifelse(people$parent_education[id] == "Low", 1.15, 1) *
-      mortality_multiplier
-    t_death[id] <- .event_age(breaks, rate, mod)
+# Dates from age in years; any resulting date above the study cutoff is lost.
+.age_to_date <- function(birth_date, ages, administrative_censoring) {
+  ans <- rep(as.Date(NA), length(ages))
+  idx <- which(is.finite(ages))
+  if (length(idx)) {
+    ans[idx] <- birth_date[idx] + as.integer(round(ages[idx] * 365.2425))
   }
-  t_emig <- .event_age(breaks, move_rates,
-                        emigration_multiplier *
-                          ifelse(people$parent_education == "High", 1.15, .95))
+  ans[!is.na(ans) & ans > administrative_censoring] <- as.Date(NA)
+  ans
+}
 
-  # First observed event only (emigration terminates domestic observation).
-  death_first <- is.finite(t_death) & t_death < t_emig
-  emig_first <- is.finite(t_emig) & t_emig < t_death
-  people[, `:=`(death_date = as.Date(NA), emigration_date = as.Date(NA))]
-  if (any(death_first)) {
-    people[which(death_first), death_date :=
-             birth_date + as.integer(round(t_death[death_first] * 365.25))]
-  }
-  if (any(emig_first)) {
-    people[which(emig_first), emigration_date :=
-             birth_date + as.integer(round(t_emig[emig_first] * 365.25))]
-  }
-  people[!is.na(death_date) & death_date > snapshot_cutoff, death_date := as.Date(NA)]
-  people[!is.na(emigration_date) & emigration_date > snapshot_cutoff,
-         emigration_date := as.Date(NA)]
-  # A simulated event can occur on date of birth (infant death/emigration).
-  # Such children will simply have no subsequently recorded examinations.
+# Exact completed years and months by calendar components; time-in-years for
+# continuous growth is days / 365.2425, not a completed-year calculation.
+.completed_years <- function(dob, when) {
+  as.integer(format(when, "%Y")) - as.integer(format(dob, "%Y")) -
+    as.integer(format(when, "%m%d") < format(dob, "%m%d"))
+}
+.completed_months <- function(dob, when) {
+  12L * (as.integer(format(when, "%Y")) - as.integer(format(dob, "%Y"))) +
+    as.integer(format(when, "%m")) - as.integer(format(dob, "%m")) -
+    as.integer(as.integer(format(when, "%d")) <
+               as.integer(format(dob, "%d")))
+}
 
-  # Visit opportunities (not guaranteed captured): more in infancy, with
-  # school measurements around entry, middle school, and adolescence.
-  schedule <- data.table(
-    visit_id = seq_len(13L),
-    target_age = c(.10, .25, .5, .8, 1, 2, 3, 4, 5,
-                   5.8, 9.5, 14.5, 16.3),
-    jitter = c(.04, .06, .08, .12, .13, .20, .25, .30, .35,
-               .45, 1.0, 1.0, .55),
-    base_capture = c(.82, .79, .77, .72, .62, .43, .35, .32, .30,
-                     .87, .67, .83, .35),
-    source = c(rep("health_nurse", 4), rep("gp_or_nurse", 5),
-               rep("school_nurse", 4))
-  )
-  candidates <- CJ(cpr = people$cpr, visit_id = schedule$visit_id)
-  candidates <- merge(candidates, people, by = "cpr", sort = FALSE)
-  candidates <- merge(candidates, schedule, by = "visit_id", sort = FALSE)
-  candidates[, age_at_visit := pmax(.01, target_age +
-                                      runif(.N, min = -1, max = 1) * jitter)]
-  candidates[, DATE := birth_date + as.integer(round(age_at_visit * 365.25))]
-  candidates <- candidates[
-    DATE >= register_start & DATE <= snapshot_cutoff &
-      age_at_visit < 18 &
-      (is.na(death_date) | DATE < death_date) &
-      (is.na(emigration_date) | DATE < emigration_date)
-  ]
-
-  # Municipality differences model technical/non-random recording variation,
-  # not measured socioeconomic differences between Danish municipalities.
-  muni_factors <- runif(25L, .85, 1.07)
-  muni_factors[3L] <- .62
-  people[, municipality_factor := muni_factors[muni_index]]
-  people[, ever_recordable := runif(.N) < .96]
-  candidates[people, on = "cpr", `:=`(
-    municipality_factor = i.municipality_factor,
-    ever_recordable = i.ever_recordable
+# Add event dates to population and find first domestic observation exit.
+# For a single-emigration teaching model there is no subsequent immigration.
+.with_vitals <- function(population, deaths, emigrations,
+                         administrative_censoring) {
+  p <- data.table::copy(data.table::as.data.table(population))
+  p <- merge(p, data.table::as.data.table(deaths), by = "cpr", all.x = TRUE,
+             sort = FALSE)
+  p <- merge(p, data.table::as.data.table(emigrations), by = "cpr", all.x = TRUE,
+             sort = FALSE)
+  cap <- administrative_censoring + 1L
+  p[, last_possible_date := pmin(
+    data.table::fifelse(is.na(death_date), cap, death_date),
+    data.table::fifelse(is.na(emigration_date), cap, emigration_date), cap
   )]
-  candidates[, measurement_year := as.integer(format(DATE, "%Y"))]
-  candidates[, calendar_factor := fcase(
-    measurement_year < 2012L, .55,
-    measurement_year <= 2017L, 1.00,
-    default = .83
-  )]
-  candidates[, capture_prob := pmin(.99, base_capture *
-                                     municipality_factor * calendar_factor *
-                                     fifelse(parent_education == "Low", .92, 1))]
-  candidates <- candidates[ever_recordable & runif(.N) < capture_prob]
+  p
+}
 
-  # Latent growth -> clean measured heights (0.5 cm) and weights (10 grams).
-  candidates[, true_height_cm := .height_at_age(
-    age_at_visit, sex, height_z, puberty_shift)]
-  candidates[, true_bmi := .bmi_at_age(
-    age_at_visit, sex, bmi_z, early_bmi_z, adolescent_bmi_z, growth_phase)]
-  candidates[, true_weight_kg := true_bmi * (true_height_cm / 100)^2]
-  candidates[, clean_height_cm := round((true_height_cm +
-                                           rnorm(.N, sd = .20)) * 2) / 2]
-  candidates[, clean_weight_grams := as.integer(round(
-    (true_weight_kg + rnorm(.N, sd = .07)) * 1000 / 10) * 10)]
-  candidates[, clean_bmi := (clean_weight_grams / 1000) /
-               (clean_height_cm / 100)^2]
-  ic <- .classify_iotf(candidates$clean_bmi, candidates$age_at_visit,
-                       candidates$sex, ref)
-  candidates[, `:=`(BMIKATEGORIKODE = ic$code,
-                    BMIKATEGORINAVN = ic$label)]
-
-  # The historical data dictionary includes DOB, sex/municipality/region
-  # codes and labels. Omit school-related fields by explicit course choice.
-  candidates[, `:=`(
+# Common background columns from the historical child register.
+.add_background <- function(dt) {
+  dt[, `:=`(
     FOEDSELSDATO = birth_date,
-    KOENSKODE = fifelse(sex == "M", 1L, 2L),
-    KOENSNAVN = fifelse(sex == "M", "Boy", "Girl"),
+    KOENSKODE = data.table::fifelse(sex == "M", 1L, 2L),
+    KOENSNAVN = data.table::fifelse(sex == "M", "Boy", "Girl"),
     KOMMUNEKODE = municipality,
     KOMMUNENAVN = municipality_name,
     REGIONSKODE = region_code,
-    REGIONSNAVN = region,
-    HOEJDE_CM = clean_height_cm,
-    VAEGT_GRAM = clean_weight_grams
+    REGIONSNAVN = region
   )]
-  candidates[, ALDER_AAR := floor(as.numeric(DATE - FOEDSELSDATO) / 365.25)]
-  candidates[, ALDER_MAANED := pmax(0L, as.integer(
-    (as.integer(format(DATE, "%Y")) - as.integer(format(FOEDSELSDATO, "%Y"))) * 12L +
-      (as.integer(format(DATE, "%m")) - as.integer(format(FOEDSELSDATO, "%m"))) -
-      (as.integer(format(DATE, "%d")) < as.integer(format(FOEDSELSDATO, "%d")))
-  ))]
-  candidates[, OPRETTELSESDATO := pmin(
-    DATE + as.integer(pmin(120, rexp(.N, rate = 1 / 14))), snapshot_cutoff)]
+  dt
+}
 
-  measurement_cols <- c(
-    "cpr", "DATE", "OPRETTELSESDATO", "FOEDSELSDATO",
+# Illustrative mean curves; they are NOT normative height/BMI standards.
+.growth_knots <- c(0, .1, .25, .5, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 17, 18, 25, 35)
+.mean_height_f <- c(49.1, 54.5, 59.5, 65.8, 74.1, 86.6, 95.0, 102.5,
+                    115.5, 127.0, 138.0, 150.7, 160.3, 163.0, 163.5,
+                    164.0, 164.5, 164.5)
+.mean_height_m <- c(49.9, 55.3, 61.1, 67.6, 75.7, 87.8, 96.1, 103.4,
+                    116.4, 128.0, 138.5, 149.5, 163.1, 173.0, 175.1,
+                    176.5, 177.1, 177.1)
+.mean_bmi_f <- c(13.5, 15.3, 16.8, 17.4, 17.2, 16.5, 16.0, 15.7,
+                 15.6, 16.0, 16.9, 18.2, 19.6, 21.0, 21.5, 21.9, 23.6, 24.3)
+.mean_bmi_m <- c(13.6, 15.4, 17.0, 17.7, 17.3, 16.6, 16.1, 15.9,
+                 15.8, 16.2, 17.0, 18.3, 19.8, 21.1, 21.6, 22.0, 24.0, 24.7)
+
+.sex_curve <- function(age, sex, male, female) {
+  out <- rep(NA_real_, length(age))
+  boys <- which(sex == "M" & !is.na(age))
+  girls <- which(sex == "F" & !is.na(age))
+  if (length(boys)) {
+    out[boys] <- stats::approx(.growth_knots, male, xout = age[boys], rule = 2)$y
+  }
+  if (length(girls)) {
+    out[girls] <- stats::approx(.growth_knots, female, xout = age[girls], rule = 2)$y
+  }
+  out
+}
+
+# Pubertal age warping is monotone for timing_shift in [-1.7, 1.7].
+# Thus the reference curve still grows with age while timing varies.
+.height_at_age <- function(age, sex, height_z, timing_shift) {
+  phase <- pmin(1, pmax(0, (age - 8) / 10))
+  pubertal_warp <- timing_shift * sin(pi * phase)
+  warped_age <- pmax(0, age + pubertal_warp)
+  reference <- .sex_curve(warped_age, sex, .mean_height_m, .mean_height_f)
+  sd_cm <- stats::approx(c(0, 1, 6, 12, 18, 25),
+                         c(1.8, 2.8, 4.4, 5.6, 6.4, 6.7),
+                         xout = age, rule = 2)$y
+  pmax(40, reference + sd_cm * height_z)
+}
+
+# BMI rises in late infancy, falls towards an age-5/6 adiposity rebound,
+# and then increases. Individual z-components induce persistent correlation.
+.bmi_at_age <- function(age, sex, bmi_stable_z, early_z, adolescent_z,
+                        adult_lifestyle_z = 0) {
+  reference <- .sex_curve(age, sex, .mean_bmi_m, .mean_bmi_f)
+  sd_bmi <- stats::approx(c(0, 1, 2, 6, 10, 14, 18, 25, 35),
+                          c(.9, 1.1, 1.2, 1.65, 2.0, 2.5, 3.2, 4.0, 4.2),
+                          xout = age, rule = 2)$y
+  z <- .72 * bmi_stable_z + .32 * early_z * exp(-age / 4) +
+    .30 * adolescent_z * stats::plogis((age - 9) / 2) +
+    .50 * adult_lifestyle_z * stats::plogis((age - 19) / 1.8)
+  pmax(10.5, reference + sd_bmi * z)
+}
+
+.read_iotf <- function(path) {
+  if (!file.exists(path)) stop("IOTF file not found: ", path)
+  x <- data.table::fread(path)
+  if (!all(c("sex", "age_years", "underweight", "overweight", "obesity") %in%
+           names(x))) stop("Invalid IOTF reference columns")
+  if (nrow(x) != 66L || any(!x$sex %in% c("F", "M")) ||
+      any(x$underweight >= x$overweight) || any(x$overweight >= x$obesity)) {
+    stop("IOTF reference must cover sex by half-year age from 2 to 18")
+  }
+  data.table::setorder(x, sex, age_years)
+  for (s in c("F", "M")) {
+    if (!isTRUE(all.equal(x[sex == s, age_years], seq(2, 18, .5)))) {
+      stop("IOTF ages must be 2, 2.5, ..., 18 for each sex")
+    }
+  }
+  x
+}
+
+.classify_iotf <- function(bmi, age, sex, reference) {
+  code <- rep(NA_integer_, length(bmi))
+  eligible <- is.finite(bmi) & is.finite(age) & age >= 2 & age < 18
+  for (s in c("F", "M")) {
+    ii <- which(eligible & sex == s)
+    if (!length(ii)) next
+    ref <- reference[sex == s]
+    cut1 <- stats::approx(ref$age_years, ref$underweight, xout = age[ii])$y
+    cut2 <- stats::approx(ref$age_years, ref$overweight, xout = age[ii])$y
+    cut3 <- stats::approx(ref$age_years, ref$obesity, xout = age[ii])$y
+    code[ii] <- 1L + (bmi[ii] >= cut1) + (bmi[ii] >= cut2) + (bmi[ii] >= cut3)
+  }
+  labels <- c("Underweight", "Normal weight", "Overweight", "Obesity")
+  list(code = code, label = labels[code])
+}
+
+# ------------------------------- Population --------------------------------
+
+simulate_population <- function(
+    sample_size = 50000L,
+    administrative_censoring = as.Date("2025-12-31"),
+    birth_years = 1995:2025,
+    seed = 11L) {
+
+  .assert_inputs(sample_size, administrative_censoring)
+  if (!length(birth_years) || any(birth_years < 1900) ||
+      any(birth_years > as.integer(format(administrative_censoring, "%Y")))) {
+    stop("birth_years must fall before administrative_censoring")
+  }
+  set.seed(seed)
+  n <- as.integer(sample_size)
+  yrs <- sample(birth_years, n, replace = TRUE)
+  jan1 <- as.Date(sprintf("%04d-01-01", yrs))
+  next_jan1 <- as.Date(sprintf("%04d-01-01", yrs + 1L))
+  dob <- jan1 + as.integer(floor(stats::runif(n) * as.numeric(next_jan1 - jan1)))
+  # For a censoring date before Dec 31, remove the small number born after it.
+  # Sample replacement from existing pre-cutoff dates to preserve sample size.
+  late <- which(dob > administrative_censoring)
+  if (length(late)) {
+    valid <- which(dob <= administrative_censoring)
+    if (!length(valid)) stop("No sampled births on or before cutoff")
+    dob[late] <- sample(dob[valid], length(late), replace = TRUE)
+  }
+
+  # Twenty-five fictional municipalities across the five Danish regions.
+  # Their codes begin with 'S', and MUST NOT be mistaken for real municipality
+  # identifiers. The region names (not the municipality codes) are real.
+  municipalities <- sprintf("S%03d", 1:25)
+  names_by_region <- c("Capital Region", "Region Zealand", "Region of Southern Denmark",
+                       "Central Denmark Region", "North Denmark Region")
+  region_codes <- c("1084", "1085", "1083", "1082", "1081")
+  muni <- sample.int(25L, n, replace = TRUE,
+                     prob = rep(c(.26, .18, .24, .22, .10), each = 5L))
+  ridx <- (muni - 1L) %/% 5L + 1L
+  data.table::data.table(
+    cpr = sprintf("SIM%09d", seq_len(n)),  # never a valid, identifiable CPR
+    birth_date = dob,
+    sex = sample(c("F", "M"), n, replace = TRUE, prob = c(.487, .513)),
+    municipality = municipalities[muni],
+    municipality_name = sprintf("Synthetic municipality %02d", muni),
+    region = names_by_region[ridx],
+    region_code = region_codes[ridx]
+  )
+}
+
+# Instructor-only random traits. Reused by the child and adult generators.
+# This is NOT a student dataset: do not export it to the public student folder.
+simulate_latent_traits <- function(
+    sample_size,
+    administrative_censoring = as.Date("2025-12-31"),
+    population,
+    seed = 12L) {
+  .assert_inputs(sample_size, administrative_censoring, population)
+  set.seed(seed)
+  n <- nrow(population)
+  # Household background drives moderate shared dependence between household
+  # tobacco exposure, BMI, and subsequent healthcare need, without pretending
+  # that these latent quantities are observed register variables.
+  socioeconomic_z <- stats::rnorm(n)
+  bmi_stable_z <- .15 * socioeconomic_z + stats::rnorm(n)
+  adult_lifestyle_z <- .25 * socioeconomic_z + stats::rnorm(n)
+  data.table::data.table(
+    cpr = population$cpr,
+    socioeconomic_z = socioeconomic_z,
+    height_z = stats::rnorm(n),
+    bmi_stable_z = bmi_stable_z,
+    early_z = stats::rnorm(n),
+    adolescent_z = stats::rnorm(n),
+    timing_shift = pmax(-1.7, pmin(1.7, stats::rnorm(n, sd = .8))),
+    adult_lifestyle_z = adult_lifestyle_z,
+    adult_random_change = stats::rnorm(n, sd = 2.1),
+    healthcare_need = as.integer(stats::runif(n) < stats::plogis(
+      -1.4 + .45 * bmi_stable_z + .20 * socioeconomic_z))
+  )
+}
+
+# ------------------------------- Vital events ------------------------------
+
+simulate_emigrations <- function(
+    sample_size,
+    administrative_censoring = as.Date("2025-12-31"),
+    population,
+    event_rates_file = "reference/event_rates_teaching.csv",
+    rate_multiplier = 1,
+    seed = 21L) {
+  .assert_inputs(sample_size, administrative_censoring, population)
+  if (!is.numeric(rate_multiplier) || length(rate_multiplier) != 1L ||
+      !is.finite(rate_multiplier) || rate_multiplier < 0) {
+    stop("rate_multiplier must be >= 0")
+  }
+  rate <- .read_rates(event_rates_file)
+  set.seed(seed)
+  p <- data.table::as.data.table(population)
+  ages <- rep(Inf, nrow(p))
+  for (s in c("F", "M")) {
+    ii <- which(p$sex == s)
+    r <- if (s == "F") rate$emigration_female else rate$emigration_male
+    ages[ii] <- .draw_event_age(rate$age_from, rate$age_to, r,
+                                rep(rate_multiplier, length(ii)))
+  }
+  dates <- .age_to_date(p$birth_date, ages, administrative_censoring)
+  out <- data.table::data.table(cpr = p$cpr, emigration_date = dates)
+  out[!is.na(emigration_date)]
+}
+
+simulate_deaths <- function(
+    sample_size,
+    administrative_censoring = as.Date("2025-12-31"),
+    population,
+    emigrations,
+    event_rates_file = "reference/event_rates_teaching.csv",
+    rate_multiplier = 1,
+    seed = 22L) {
+  .assert_inputs(sample_size, administrative_censoring, population)
+  if (!is.numeric(rate_multiplier) || length(rate_multiplier) != 1L ||
+      !is.finite(rate_multiplier) || rate_multiplier < 0) {
+    stop("rate_multiplier must be >= 0")
+  }
+  rate <- .read_rates(event_rates_file)
+  set.seed(seed)
+  p <- data.table::copy(data.table::as.data.table(population))
+  ages <- rep(Inf, nrow(p))
+  for (s in c("F", "M")) {
+    ii <- which(p$sex == s)
+    r <- if (s == "F") rate$death_female else rate$death_male
+    ages[ii] <- .draw_event_age(rate$age_from, rate$age_to, r,
+                                rep(rate_multiplier, length(ii)))
+  }
+  p[, death_date := .age_to_date(birth_date, ages, administrative_censoring)]
+  if (nrow(emigrations)) {
+    p <- merge(p, data.table::as.data.table(emigrations), by = "cpr",
+               all.x = TRUE, sort = FALSE)
+    # One permanent emigration; death after emigration is not observed in DK.
+    p[!is.na(emigration_date) & !is.na(death_date) &
+        death_date >= emigration_date, death_date := as.Date(NA)]
+  }
+  p[!is.na(death_date), .(cpr, death_date)]
+}
+
+# -------------------------- Competing-event cleanup -------------------------
+
+# The two candidate event times represent competing FIRST exits from the
+# resident/alive population. simulate_deaths() keeps a domestic death only if
+# it occurs BEFORE the provisional emigration date. Here we discard the
+# converse candidates: emigrations scheduled AFTER an observed death.
+# Without this reconciliation, the same person could have a death followed by
+# emigration, even though there is no return migration in the teaching model.
+finalize_emigrations <- function(emigration_candidates, deaths) {
+  e <- data.table::copy(data.table::as.data.table(emigration_candidates))
+  d <- data.table::as.data.table(deaths)
+  if (!all(c("cpr", "emigration_date") %in% names(e)) ||
+      !all(c("cpr", "death_date") %in% names(d))) {
+    stop("Expected (cpr, emigration_date) and (cpr, death_date) data tables")
+  }
+  if (anyDuplicated(e$cpr) || anyDuplicated(d$cpr)) {
+    stop("Expected at most one candidate emigration/death per person")
+  }
+  if (!nrow(e) || !nrow(d)) return(e)
+
+  both <- merge(e, d, by = "cpr", sort = FALSE)
+  # A domestic death on/after emigration must already have been censored by
+  # simulate_deaths(..., emigrations = emigration_candidates). Failing here
+  # catches use of a mismatched candidate set.
+  if (nrow(both) && any(both$death_date >= both$emigration_date)) {
+    stop("Domestic death on/after emigration: pass the SAME candidate ",
+         "emigrations to simulate_deaths() and finalize_emigrations()")
+  }
+  # Every candidate also present in observed deaths has a death BEFORE its
+  # emigration date. Keep those persons only in the deaths dataset.
+  e[!cpr %in% d$cpr]
+}
+
+# -------------------------- Childhood measurements -------------------------
+
+simulate_child_measurements <- function(
+    sample_size,
+    administrative_censoring = as.Date("2025-12-31"),
+    population,
+    latent_traits,
+    deaths,
+    emigrations,
+    iotf_reference_file = "reference/iotf_cutoffs.csv",
+    register_start = as.Date("2009-01-01"),
+    error_rate = .006,
+    missing_rate = .004,
+    duplicate_rate = .008,
+    category_error_rate = .002,
+    return_details = FALSE,
+    seed = 31L) {
+
+  .assert_inputs(sample_size, administrative_censoring, population)
+  if (register_start > administrative_censoring) stop("register_start after cutoff")
+  for (r in c(error_rate, missing_rate, duplicate_rate, category_error_rate)) {
+    if (!is.finite(r) || r < 0 || r >= 1) stop("Error rates must be in [0,1)")
+  }
+  set.seed(seed)
+  reference <- .read_iotf(iotf_reference_file)
+  p <- .with_vitals(population, deaths, emigrations, administrative_censoring)
+  p <- merge(p, data.table::as.data.table(latent_traits), by = "cpr",
+             all.x = TRUE, sort = FALSE)
+  if (anyNA(p$height_z) || anyNA(p$bmi_stable_z)) {
+    stop("Each person must have instructor-only latent growth traits")
+  }
+
+  # Opportunities for routine visits, not guaranteed to be reported.
+  # 0-1 home health visits, 1-5 GP visits (voluntary reporting), school entry,
+  # mid-school, and last part of compulsory schooling (Andersen et al. 2023).
+  schedule <- data.table::data.table(
+    visit = 1:13,
+    target_age = c(.08, .24, .43, .70, .96, 1.6, 2.3, 3.4, 4.7,
+                   5.8, 9.5, 14.6, 16.4),
+    jitter_years = c(.035, .055, .075, .08, .10, .14, .22, .27, .35,
+                     .5, 1.1, 1.1, .5),
+    base_capture = c(.83, .86, .83, .76, .72, .45, .43, .38, .34,
+                     .87, .70, .83, .26),
+    MEASUREMENT_SETTING = c(rep("Health nurse", 5L), rep("GP/health nurse", 4L),
+                            rep("School nurse", 4L))
+  )
+  opportunities <- data.table::CJ(cpr = p$cpr, visit = schedule$visit)
+  opportunities <- merge(opportunities, schedule, by = "visit", sort = FALSE)
+  opportunities <- merge(opportunities, p, by = "cpr", sort = FALSE)
+  opportunities[, age_y := pmax(.012,
+                  target_age + stats::runif(.N, -1, 1) * jitter_years)]
+  opportunities[, DATE := birth_date + as.integer(round(age_y * 365.2425))]
+  opportunities <- opportunities[
+    DATE >= register_start & DATE <= administrative_censoring &
+    DATE > birth_date & age_y < 18 & DATE < last_possible_date
+  ]
+
+  # Incompleteness: municipality-specific differences, lower 2009-2011
+  # completeness and a decline after 2017, combined with occasional children
+  # who never enter the observed measurement file.
+  # These are teaching mechanisms, not estimated effects for municipalities.
+  muni_codes <- sort(unique(population$municipality))
+  municipality_factor <- stats::runif(length(muni_codes), .80, 1.10)
+  if (length(municipality_factor) >= 3L) municipality_factor[3L] <- .56
+  names(municipality_factor) <- muni_codes
+  ever_reported <- data.table::data.table(
+    cpr = p$cpr, eligible_capture = stats::runif(nrow(p)) < .96
+  )
+  opportunities <- merge(opportunities, ever_reported, by = "cpr", sort = FALSE)
+  opportunities[, calendar_year := as.integer(format(DATE, "%Y"))]
+  opportunities[, calendar_factor := data.table::fcase(
+    calendar_year < 2012L, .42,
+    calendar_year <= 2017L, 1.0,
+    default = .78
+  )]
+  opportunities[, probability_recorded := pmin(.99,
+    base_capture * calendar_factor * municipality_factor[municipality] *
+      exp(-.05 * socioeconomic_z))]
+  observed <- opportunities[eligible_capture &
+                            stats::runif(.N) < probability_recorded]
+
+  # Continuous growth model: sex-specific mean + persistent person-specific
+  # size/BMI trajectory + individual puberty timing. Then measured values are
+  # rounded similarly to the actual register (0.5 cm, grams for weight).
+  observed[, true_height_cm := .height_at_age(
+    age_y, sex, height_z, timing_shift)]
+  observed[, true_bmi := .bmi_at_age(
+    age_y, sex, bmi_stable_z, early_z, adolescent_z)]
+  observed[, true_weight_kg := true_bmi * (true_height_cm / 100)^2]
+  observed[, HOEJDE_CM := round((true_height_cm +
+                  stats::rnorm(.N, sd = .18)) * 2) / 2]
+  observed[, VAEGT_GRAM := as.integer(round(
+    (true_weight_kg + stats::rnorm(.N, sd = .06)) * 1000 / 10) * 10)]
+  observed[, bmi_clean := (VAEGT_GRAM / 1000) / (HOEJDE_CM / 100)^2]
+  classification <- .classify_iotf(observed$bmi_clean, observed$age_y,
+                                   observed$sex, reference)
+  observed[, `:=`(
+    BMIKATEGORIKODE = classification$code,
+    BMIKATEGORINAVN = classification$label,
+    OPRETTELSESDATO = pmin(DATE + as.integer(pmin(120,
+      stats::rexp(.N, rate = 1 / 14))), administrative_censoring)
+  )]
+  .add_background(observed)
+  observed[, ALDER_AAR := .completed_years(FOEDSELSDATO, DATE)]
+  observed[, ALDER_MAANED := .completed_months(FOEDSELSDATO, DATE)]
+  data.table::setorder(observed, cpr, DATE, visit)
+  observed[, source_record_id := seq_len(.N)]
+
+  public_columns <- c("cpr", "DATE", "OPRETTELSESDATO", "FOEDSELSDATO",
     "ALDER_AAR", "ALDER_MAANED", "KOENSKODE", "KOENSNAVN",
     "KOMMUNEKODE", "KOMMUNENAVN", "REGIONSKODE", "REGIONSNAVN",
-    "HOEJDE_CM", "VAEGT_GRAM", "BMIKATEGORIKODE", "BMIKATEGORINAVN",
-    "source"
-  )
-  setorder(candidates, cpr, DATE, visit_id)
-  candidates[, source_measurement_id := seq_len(.N)]
-  teacher_clean_measurements <- candidates[, c("source_measurement_id", measurement_cols), with = FALSE]
-  records <- candidates[, c("source_measurement_id", measurement_cols,
-                            "true_height_cm", "true_weight_kg", "true_bmi"),
-                        with = FALSE]
+    "VAEGT_GRAM", "HOEJDE_CM", "BMIKATEGORIKODE", "BMIKATEGORINAVN",
+    "MEASUREMENT_SETTING")
+  teacher_columns <- c(public_columns, "source_record_id", "true_height_cm",
+                       "true_weight_kg", "true_bmi")
+  records <- observed[, ..teacher_columns]
   records[, `:=`(height_error = "none", weight_error = "none",
-                 category_error = FALSE, missing_height = FALSE,
-                 missing_weight = FALSE, is_duplicate = FALSE)]
+                 missing_height = FALSE, missing_weight = FALSE,
+                 category_error = FALSE, is_duplicate = FALSE)]
 
-  if (isTRUE(add_data_errors) && nrow(records) > 0L) {
-    nr <- nrow(records)
-    bad_n <- min(nr, as.integer(round(nr * height_weight_error_rate)))
-    if (bad_n > 0L) {
-      idx <- sample.int(nr, bad_n)
-      kinds <- sample(c("height_x10", "height_div10", "weight_x10",
-                        "weight_div10", "copied_height_to_weight",
-                        "height_minus_12cm"), bad_n, TRUE)
-      for (kind in unique(kinds)) {
-        ii <- idx[kinds == kind]
-        if (kind == "height_x10") {
-          records[ii, `:=`(HOEJDE_CM = HOEJDE_CM * 10,
-                          height_error = kind)]
-        } else if (kind == "height_div10") {
-          records[ii, `:=`(HOEJDE_CM = HOEJDE_CM / 10,
-                          height_error = kind)]
-        } else if (kind == "weight_x10") {
+  # Add deliberately flawed *recorded* values while retaining internally
+  # coherent underlying trajectories. Exact records and category mismatches
+  # are intentional exercises; event dates are NEVER corrupted.
+  nr <- nrow(records)
+  if (nr) {
+    nb <- min(nr, round(nr * error_rate))
+    if (nb > 0L) {
+      idx <- sample.int(nr, nb)
+      kind <- sample(c("height_x10", "height_div10", "weight_x10",
+                       "weight_div10", "copy_height_to_weight",
+                       "height_minus_12cm"), nb, replace = TRUE)
+      for (k in unique(kind)) {
+        ii <- idx[kind == k]
+        if (k == "height_x10") {
+          records[ii, `:=`(HOEJDE_CM = HOEJDE_CM * 10, height_error = k)]
+        } else if (k == "height_div10") {
+          records[ii, `:=`(HOEJDE_CM = HOEJDE_CM / 10, height_error = k)]
+        } else if (k == "weight_x10") {
           records[ii, `:=`(VAEGT_GRAM = as.integer(VAEGT_GRAM * 10),
-                          weight_error = kind)]
-        } else if (kind == "weight_div10") {
+                          weight_error = k)]
+        } else if (k == "weight_div10") {
           records[ii, `:=`(VAEGT_GRAM = as.integer(round(VAEGT_GRAM / 10)),
-                          weight_error = kind)]
-        } else if (kind == "copied_height_to_weight") {
-          # Numerically equal although the two columns use different units.
+                          weight_error = k)]
+        } else if (k == "copy_height_to_weight") {
           records[ii, `:=`(VAEGT_GRAM = as.integer(round(HOEJDE_CM)),
-                          weight_error = kind)]
-        } else if (kind == "height_minus_12cm") {
+                          weight_error = k)]
+        } else if (k == "height_minus_12cm") {
           records[ii, `:=`(HOEJDE_CM = HOEJDE_CM - 12,
-                          height_error = kind)]
+                          height_error = k)]
         }
       }
     }
-    mh <- min(nr, as.integer(round(nr * missing_item_rate)))
-    mw <- min(nr, as.integer(round(nr * missing_item_rate)))
-    if (mh) records[sample.int(nr, mh), `:=`(
-      HOEJDE_CM = NA_real_, missing_height = TRUE)]
-    if (mw) records[sample.int(nr, mw), `:=`(
-      VAEGT_GRAM = NA_integer_, missing_weight = TRUE)]
-    # Category errors may create disagreement with recalculated BMI.
-    nk <- min(nr, as.integer(round(nr * category_error_rate)))
-    eligible_code <- which(!is.na(records$BMIKATEGORIKODE))
-    nk <- min(nk, length(eligible_code))
-    if (nk > 0L) {
-      k <- sample(eligible_code, nk)
-      newcode <- (records$BMIKATEGORIKODE[k] %% 4L) + 1L
-      records[k, `:=`(BMIKATEGORIKODE = newcode,
-                      BMIKATEGORINAVN = c("Underweight", "Normal weight",
-                                           "Overweight", "Obesity")[newcode],
-                      category_error = TRUE)]
+    m <- min(nr, round(nr * missing_rate))
+    if (m > 0L) {
+      records[sample.int(nr, m), `:=`(HOEJDE_CM = NA_real_,
+                                      missing_height = TRUE)]
+      records[sample.int(nr, m), `:=`(VAEGT_GRAM = NA_integer_,
+                                      missing_weight = TRUE)]
     }
-    nd <- min(nr, as.integer(round(nr * duplicate_rate)))
+    bad_categories <- which(!is.na(records$BMIKATEGORIKODE))
+    ncat <- min(length(bad_categories), round(nr * category_error_rate))
+    if (ncat > 0L) {
+      ii <- sample(bad_categories, ncat)
+      new_code <- (records$BMIKATEGORIKODE[ii] %% 4L) + 1L
+      records[ii, `:=`(BMIKATEGORIKODE = new_code,
+        BMIKATEGORINAVN = c("Underweight", "Normal weight", "Overweight",
+                            "Obesity")[new_code], category_error = TRUE)]
+    }
+    nd <- min(nr, round(nr * duplicate_rate))
     if (nd > 0L) {
-      duplicates <- copy(records[sample.int(nr, nd)])
-      duplicates[, is_duplicate := TRUE]
-      records <- rbindlist(list(records, duplicates), use.names = TRUE)
+      extra <- data.table::copy(records[sample.int(nr, nd)])
+      extra[, is_duplicate := TRUE]
+      records <- data.table::rbindlist(list(records, extra), use.names = TRUE)
     }
   }
 
-  setorder(records, cpr, DATE, source_measurement_id, is_duplicate)
-  child_measurements <- records[, ..measurement_cols]
-  teacher_record_audit <- records[, .(
-    row_in_student_file = seq_len(.N), cpr, DATE, source_measurement_id,
-    is_duplicate, height_error, weight_error, category_error,
-    missing_height, missing_weight,
-    true_height_cm, true_weight_kg, true_bmi
-  )]
+  data.table::setorder(records, cpr, DATE, source_record_id, is_duplicate)
+  student <- records[, ..public_columns]
+  if (!return_details) return(student)
 
-  # Measurements at approximately age 25: historically observable cohorts ONLY.
-  # Selection deliberately depends on underlying adiposity and characteristics.
-  people[, adult_date := birth_date +
-           as.integer(round(25 * 365.25)) + sample(-40:80, .N, TRUE)]
-  people[, eligible_for_adult :=
-           adult_date >= register_start & adult_date <= snapshot_cutoff &
-           (is.na(death_date) | adult_date < death_date) &
-           (is.na(emigration_date) | adult_date < emigration_date)]
-  people[, adult_true_height_cm := .height_at_age(
-    rep(25, .N), sex, height_z, puberty_shift)]
-  people[, adult_true_bmi := pmax(15, .bmi_at_age(
-    rep(25, .N), sex, bmi_z, early_bmi_z, adolescent_bmi_z,
-    growth_phase) + rnorm(.N, sd = 2.0))]
-  people[, adult_height_cm := round((adult_true_height_cm +
-                                       rnorm(.N, sd = .25)) * 2) / 2]
-  people[, adult_weight_kg := round(
-    adult_true_bmi * (adult_true_height_cm / 100)^2 + rnorm(.N, sd = .2), 1)]
-
-  people[, adult_measurement_prob := NA_real_]
-  eligible_idx <- which(people$eligible_for_adult)
-  if (length(eligible_idx) > 0L) {
-    lp <- with(people[eligible_idx],
-               .38 * bmi_z + .23 * (sex == "F") +
-                 .18 * (parent_education == "Low") -
-                 .14 * (parent_education == "High"))
-    # Calibrate mean probability to requested level among eligible residents.
-    intercept <- uniroot(function(b) mean(plogis(b + lp)) -
-                           adult_measurement_prob, c(-20, 20))$root
-    people[eligible_idx, adult_measurement_prob := plogis(intercept + lp)]
-  }
-  people[, adult_observed := FALSE]
-  if (length(eligible_idx) > 0L) {
-    people[eligible_idx, adult_observed :=
-             runif(.N) < adult_measurement_prob]
-  }
-  adult_weight <- people[adult_observed == TRUE, .(
-    cpr, measurement_date = adult_date,
-    height_cm = adult_height_cm, weight_kg = adult_weight_kg
+  audit <- records[, .(
+    student_row_number = seq_len(.N), cpr, DATE, source_record_id,
+    is_duplicate, height_error, weight_error, missing_height,
+    missing_weight, category_error, true_height_cm, true_weight_kg, true_bmi
   )]
-  adult_weight[, bmi := round(weight_kg / (height_cm / 100)^2, 1)]
-  adult_weight[, weight_status := fcase(
+  list(observed = student, audit = audit)
+}
+
+# ---------------------------- Smoking at home ------------------------------
+
+simulate_smoking <- function(
+    sample_size,
+    administrative_censoring = as.Date("2025-12-31"),
+    population,
+    deaths,
+    emigrations,
+    register_start = as.Date("2009-01-01"),
+    seed = 41L) {
+  .assert_inputs(sample_size, administrative_censoring, population)
+  set.seed(seed)
+  p <- .with_vitals(population, deaths, emigrations, administrative_censoring)
+  p[, DATE := birth_date + sample(30:300, .N, replace = TRUE)]
+  p[, birth_year := as.integer(format(birth_date, "%Y"))]
+  p <- p[DATE >= register_start & DATE <= administrative_censoring &
+         DATE < last_possible_date]
+  p[, probability_reported := data.table::fcase(
+    birth_year < 2012L, .21,
+    birth_year == 2012L, .60,
+    birth_year <= 2017L, .82,
+    default = .69
+  )]
+  p <- p[stats::runif(.N) < probability_reported]
+  # Historical paper code mapping: 0=yes passive exposure; 1=no; 2=unknown.
+  p[, PASSIVRYGNINGKODE := sample(0:2, .N, replace = TRUE,
+                                  prob = c(.021, .401, .578))]
+  p[, PASSIVRYGNINGNAVN := c("Exposed", "Not exposed", "Unknown")
+    [PASSIVRYGNINGKODE + 1L]]
+  .add_background(p)
+  data.table::setorder(p, cpr)
+  p[, .(cpr, DATE, FOEDSELSDATO, KOENSKODE, KOENSNAVN,
+        KOMMUNEKODE, KOMMUNENAVN, REGIONSKODE, REGIONSNAVN,
+        PASSIVRYGNINGKODE, PASSIVRYGNINGNAVN)]
+}
+
+# ----------------------- Exclusive breastfeeding ---------------------------
+
+simulate_breastfeeding <- function(
+    sample_size,
+    administrative_censoring = as.Date("2025-12-31"),
+    population,
+    deaths,
+    emigrations,
+    register_start = as.Date("2009-01-01"),
+    seed = 42L) {
+  .assert_inputs(sample_size, administrative_censoring, population)
+  set.seed(seed)
+  p <- .with_vitals(population, deaths, emigrations, administrative_censoring)
+  p[, birth_year := as.integer(format(birth_date, "%Y"))]
+  p[, initiation := stats::runif(.N) < .87]
+  # Median 126 days, approximate 49-165-day IQR by design. This is a
+  # teaching approximation to the paper's reported distribution, not an
+  # individual-level fitted empirical duration model.
+  knots_p <- c(0, .25, .50, .75, 1)
+  knots_days <- c(0, 49, 126, 165, 330)
+  p[, VARIGHED_DAGE := as.integer(round(stats::approx(
+    knots_p, knots_days, xout = stats::runif(.N))$y))]
+  # The register occasionally contains duration=0 despite its definition.
+  zero <- which(stats::runif(nrow(p)) < .015)
+  if (length(zero)) p[zero, VARIGHED_DAGE := 0L]
+  p[, DATOSTOPPET := birth_date + VARIGHED_DAGE]
+  p <- p[initiation & DATOSTOPPET >= register_start &
+         DATOSTOPPET <= administrative_censoring &
+         DATOSTOPPET < last_possible_date]
+  p[, probability_reported := data.table::fcase(
+    birth_year < 2012L, .13,
+    birth_year <= 2017L, .63,
+    default = .58
+  )]
+  p <- p[stats::runif(.N) < probability_reported]
+  .add_background(p)
+  data.table::setorder(p, cpr)
+  p[, .(cpr, FOEDSELSDATO, KOENSKODE, KOENSNAVN,
+        KOMMUNEKODE, KOMMUNENAVN, REGIONSKODE, REGIONSNAVN,
+        DATOSTOPPET, VARIGHED_DAGE)]
+}
+
+# ------------------------- Age-25 selective survey -------------------------
+
+simulate_adult_weight <- function(
+    sample_size,
+    administrative_censoring = as.Date("2025-12-31"),
+    population,
+    latent_traits,
+    child_measurements,
+    deaths,
+    emigrations,
+    survey_date = as.Date("2025-06-30"),
+    selected = .80,
+    reason_not_selected = ~ I(bmi < 25) + I(sex == "M") +
+                            I(healthcare_need == 0),
+    selection_strength = 1,
+    age_window = c(24.5, 25.5),
+    return_details = FALSE,
+    seed = 51L) {
+
+  .assert_inputs(sample_size, administrative_censoring, population)
+  if (!inherits(survey_date, "Date") || length(survey_date) != 1L ||
+      is.na(survey_date) || survey_date > administrative_censoring) {
+    stop("survey_date must be a Date not later than administrative_censoring")
+  }
+  if (!is.numeric(selected) || length(selected) != 1L ||
+      is.na(selected) || selected < 0 || selected > 1) {
+    stop("selected must be a fraction between 0 and 1")
+  }
+  if (!inherits(reason_not_selected, "formula") ||
+      length(reason_not_selected) != 2L) {
+    stop("reason_not_selected must be a ONE-SIDED formula, e.g. ~ I(bmi<25)")
+  }
+  if (!is.numeric(selection_strength) || length(selection_strength) != 1L ||
+      !is.finite(selection_strength) || selection_strength < 0) {
+    stop("selection_strength must be a finite nonnegative number")
+  }
+  if (length(age_window) != 2L || age_window[1L] >= age_window[2L] ||
+      age_window[1L] < 0) stop("age_window must be two increasing ages")
+
+  set.seed(seed)
+  p <- .with_vitals(population, deaths, emigrations, administrative_censoring)
+  p <- merge(p, data.table::as.data.table(latent_traits), by = "cpr",
+             all.x = TRUE, sort = FALSE)
+  p[, age_at_survey := as.numeric(survey_date - birth_date) / 365.2425]
+
+  # Only persons who already have >=1 measurement in the child register,
+  # are resident/alive on the survey date, and are approximately age 25.
+  child_cprs <- unique(child_measurements$cpr)
+  eligible <- p[cpr %in% child_cprs &
+    age_at_survey >= age_window[1L] & age_at_survey < age_window[2L] &
+    survey_date >= birth_date & survey_date < last_possible_date]
+
+  if (!nrow(eligible)) {
+    empty <- data.table::data.table(
+      cpr = character(), measurement_date = as.Date(character()),
+      weight_kg = numeric(), height_cm = numeric(), bmi = numeric(),
+      weight_status = character())
+    if (return_details) return(list(observed = empty,
+                                    selection_audit = data.table::data.table()))
+    return(empty)
+  }
+
+  # BMI at 25 inherits the childhood adiposity trajectory, but new lifestyle
+  # processes, socio-environmental shocks and random BMI changes accumulate
+  # after adolescence. These UNMEASURED variables are only in latent_traits.
+  eligible[, true_height_cm := .height_at_age(
+    age_at_survey, sex, height_z, timing_shift)]
+  eligible[, bmi := pmax(15,
+    .bmi_at_age(age_at_survey, sex, bmi_stable_z, early_z, adolescent_z,
+                adult_lifestyle_z) + adult_random_change)]
+  eligible[, adolescent_bmi := .bmi_at_age(15, sex, bmi_stable_z,
+                                          early_z, adolescent_z)]
+
+  # One-sided formula encodes predictors of NON-selection. Positive columns
+  # imply higher nonselection; use I(-bmi), I(bmi<25), etc. to choose signs.
+  # Standardize nonconstant model-matrix columns to allow mixed scales. Each
+  # nonconstant term contributes equally, with magnitude selection_strength.
+  x <- stats::model.matrix(reason_not_selected, data = eligible)
+  x <- x[, colnames(x) != "(Intercept)", drop = FALSE]
+  if (ncol(x)) {
+    col_sd <- apply(x, 2L, stats::sd)
+    retain <- is.finite(col_sd) & col_sd > 1e-8
+    x <- x[, retain, drop = FALSE]
+  }
+  if (ncol(x)) {
+    for (j in seq_len(ncol(x))) {
+      x[, j] <- (x[, j] - mean(x[, j])) / stats::sd(x[, j])
+    }
+    nonselection_score <- rowMeans(x)
+  } else {
+    nonselection_score <- rep(0, nrow(eligible))
+  }
+  if (any(!is.finite(nonselection_score))) {
+    stop("reason_not_selected produced nonfinite predictions")
+  }
+  weights <- exp(pmax(-12, pmin(12,
+    -selection_strength * nonselection_score)))
+  n_to_select <- as.integer(round(nrow(eligible) * selected))
+  eligible[, was_selected := FALSE]
+  if (n_to_select > 0L) {
+    ii <- sample.int(nrow(eligible), n_to_select, replace = FALSE, prob = weights)
+    eligible[ii, was_selected := TRUE]
+  }
+
+  # Only selected persons have a recorded weight and height. The student
+  # dataset does not contain healthcare_need or unmeasured change variables.
+  enrolled <- eligible[was_selected == TRUE]
+  enrolled[, height_cm := round((true_height_cm +
+                       stats::rnorm(.N, sd = .25)) * 2) / 2]
+  enrolled[, weight_kg := round((bmi * (true_height_cm / 100)^2 +
+                        stats::rnorm(.N, sd = .18)), 1)]
+  enrolled[, bmi := round(weight_kg / (height_cm / 100)^2, 1)]
+  enrolled[, weight_status := data.table::fcase(
     bmi < 18.5, "Underweight",
     bmi < 25, "Normal weight",
     bmi < 30, "Overweight",
     default = "Obesity"
   )]
-
-  # Public tables: student does not see underlying values or error flags.
-  population <- people[, .(cpr, birth_date, sex, municipality, region)]
-  parental_education <- people[, .(cpr, parent_education)]
-  emigrations <- people[!is.na(emigration_date), .(cpr, emigration_date)]
-  deaths <- people[!is.na(death_date), .(cpr, death_date)]
-
-  teacher_truth <- people[, .(
-    cpr, height_z, bmi_z, early_bmi_z, adolescent_bmi_z,
-    parent_education, ever_recordable, municipality_factor,
-    emigration_date, death_date, adult_date, eligible_for_adult,
-    adult_measurement_prob, adult_observed,
-    latent_bmi_at_25 = fifelse(eligible_for_adult, adult_true_bmi, NA_real_)
-  )]
-  for (dt in list(population, parental_education, adult_weight,
-                  emigrations, deaths, teacher_truth)) setkey(dt, cpr)
-  setkey(child_measurements, cpr)
-  # Re-align instructor's audit to public table order after keying.
-  setkey(teacher_record_audit, cpr)
-  teacher_record_audit[, row_in_student_file := seq_len(.N)]
-  setkey(teacher_clean_measurements, cpr)
-
-  list(
-    population = population,
-    child_measurements = child_measurements,
-    parental_education = parental_education,
-    adult_weight = adult_weight,
-    emigrations = emigrations,
-    deaths = deaths,
-    teacher_truth = teacher_truth,
-    teacher_clean_measurements = teacher_clean_measurements,
-    teacher_record_audit = teacher_record_audit,
-    settings = list(n = n, seed = seed, snapshot_cutoff = snapshot_cutoff,
-                    register_start = register_start,
-                    birth_years = birth_years,
-                    adult_measurement_prob = adult_measurement_prob,
-                    mortality_multiplier = mortality_multiplier,
-                    emigration_multiplier = emigration_multiplier,
-                    iotf_reference_file = iotf_reference_file)
-  )
+  public <- enrolled[, .(cpr, measurement_date = survey_date,
+                          weight_kg, height_cm, bmi, weight_status)]
+  data.table::setorder(public, cpr)
+  if (!return_details) return(public)
+  teacher <- eligible[, .(cpr, age_at_survey, sex,
+    true_bmi_25 = bmi, adolescent_bmi, healthcare_need, adult_lifestyle_z,
+    adult_random_change, nonselection_score, was_selected)]
+  data.table::setorder(teacher, cpr)
+  list(observed = public, selection_audit = teacher)
 }
 
-validate_child_register <- function(sim, verbose = TRUE) {
-  p <- sim$population
-  g <- sim$child_measurements
-  a <- sim$adult_weight
-  d <- sim$deaths
-  e <- sim$emigrations
-  cutoff <- sim$settings$snapshot_cutoff
-  start <- sim$settings$register_start
-  stopifnot(!anyDuplicated(p$cpr), !anyDuplicated(a$cpr),
-            !anyDuplicated(d$cpr), !anyDuplicated(e$cpr),
-            all(g$cpr %in% p$cpr), all(a$cpr %in% p$cpr),
-            all(d$cpr %in% p$cpr), all(e$cpr %in% p$cpr),
-            !length(intersect(e$cpr, d$cpr)),
-            all(g$DATE >= start & g$DATE <= cutoff),
-            all(g$DATE >= g$FOEDSELSDATO),
-            all(g$ALDER_AAR >= 0 & g$ALDER_AAR <= 17),
-            all(g$HOEJDE_CM[!is.na(g$HOEJDE_CM)] > 0),
-            all(g$VAEGT_GRAM[!is.na(g$VAEGT_GRAM)] >= 0),
-            all(is.na(g$BMIKATEGORIKODE[g$ALDER_AAR < 2])),
-            all(a$measurement_date >= start & a$measurement_date <= cutoff),
-            all(d$death_date <= cutoff), all(e$emigration_date <= cutoff))
-  if (nrow(g)) {
-    last <- merge(g[, .(cpr, DATE)], d, by = "cpr")
-    stopifnot(all(last$DATE < last$death_date))
-    last <- merge(g[, .(cpr, DATE)], e, by = "cpr")
-    stopifnot(all(last$DATE < last$emigration_date))
+# ----------------------------- Linkage checks ------------------------------
+
+validate_simulated_data <- function(
+    population, child_measurements, smoking, breastfeeding, adult_weight,
+    emigrations, deaths,
+    administrative_censoring = as.Date("2025-12-31"),
+    measurement_audit = NULL,
+    adult_selection_audit = NULL) {
+
+  p <- data.table::as.data.table(population)
+  m <- data.table::as.data.table(child_measurements)
+  s <- data.table::as.data.table(smoking)
+  b <- data.table::as.data.table(breastfeeding)
+  a <- data.table::as.data.table(adult_weight)
+  e <- data.table::as.data.table(emigrations)
+  d <- data.table::as.data.table(deaths)
+
+  stopifnot(!anyDuplicated(p$cpr), !anyDuplicated(s$cpr),
+            !anyDuplicated(b$cpr), !anyDuplicated(a$cpr),
+            !anyDuplicated(e$cpr), !anyDuplicated(d$cpr))
+  for (dt in list(m, s, b, a, e, d)) {
+    stopifnot(all(dt$cpr %in% p$cpr))
+  }
+  if (length(intersect(d$cpr, e$cpr))) {
+    stop("A person has both death and emigration in the first-exit model. ",
+         "Generate emigration_candidates, then deaths conditional on those ",
+         "candidates, then use finalize_emigrations() to create emigrations.")
+  }
+  stopifnot(all(p$birth_date <= administrative_censoring),
+            all(d$death_date <= administrative_censoring),
+            all(e$emigration_date <= administrative_censoring))
+
+  vital <- .with_vitals(p, d, e, administrative_censoring)
+  check_dates <- function(dt, date_col, allow_birth_day = FALSE) {
+    if (!nrow(dt)) return(invisible(TRUE))
+    tmp <- merge(dt[, .(cpr, event_date = get(date_col))],
+                 vital[, .(cpr, birth_date, last_possible_date)],
+                 by = "cpr", all.x = TRUE, sort = FALSE)
+    stopifnot(all(tmp$event_date <= administrative_censoring),
+              all(tmp$event_date < tmp$last_possible_date))
+    if (allow_birth_day) {
+      stopifnot(all(tmp$event_date >= tmp$birth_date))
+    } else {
+      stopifnot(all(tmp$event_date > tmp$birth_date))
+    }
+    invisible(TRUE)
+  }
+  check_dates(m, "DATE")
+  check_dates(s, "DATE")
+  check_dates(b, "DATOSTOPPET", allow_birth_day = TRUE)
+  check_dates(a, "measurement_date")
+  if (nrow(b)) {
+    stopifnot(all(b$VARIGHED_DAGE >= 0), all(b$VARIGHED_DAGE <= 365),
+              identical(as.integer(b$DATOSTOPPET - b$FOEDSELSDATO),
+                        as.integer(b$VARIGHED_DAGE)))
+  }
+  if (nrow(s)) {
+    stopifnot(all(s$PASSIVRYGNINGKODE %in% 0:2))
+  }
+  if (nrow(m)) {
+    stopifnot(all(m$ALDER_AAR >= 0 & m$ALDER_AAR <= 17),
+              all(m$ALDER_MAANED >= 0),
+              all(is.na(m$BMIKATEGORIKODE[m$ALDER_AAR < 2])))
   }
   if (nrow(a)) {
-    adult_info <- merge(a, p[, .(cpr, birth_date)], by = "cpr")
-    adult_age <- as.numeric(adult_info$measurement_date - adult_info$birth_date) / 365.25
-    stopifnot(all(adult_age > 24.8 & adult_age < 25.4))
-    stopifnot(all(merge(a[, .(cpr, measurement_date)], d, by = "cpr")$measurement_date <
-                    merge(a[, .(cpr, measurement_date)], d, by = "cpr")$death_date))
-    stopifnot(all(merge(a[, .(cpr, measurement_date)], e, by = "cpr")$measurement_date <
-                    merge(a[, .(cpr, measurement_date)], e, by = "cpr")$emigration_date))
+    check <- merge(a[, .(cpr, measurement_date)],
+                   p[, .(cpr, birth_date)], by = "cpr", sort = FALSE)
+    ages <- as.numeric(check$measurement_date - check$birth_date) / 365.2425
+    stopifnot(all(ages >= 24.5 & ages < 25.5),
+              all(a$cpr %in% m$cpr),
+              all(a$bmi > 10 & a$bmi < 80))
   }
-  audit <- sim$teacher_record_audit
-  stopifnot(nrow(audit) == nrow(g),
-            identical(audit$cpr, g$cpr),
-            identical(audit$DATE, g$DATE),
-            identical(audit$row_in_student_file, seq_len(nrow(g))))
-  eligible <- sim$teacher_truth[eligible_for_adult == TRUE]
-  summary <- data.table(
-    metric = c("Population", "Child measurements", "Children with measurements",
-               "Adult-eligible survivors/residents", "Adult measured",
-               "Adult measurement fraction among eligible",
-               "Deaths", "Emigrations", "Child duplicate rows",
-               "Child missing height", "Child missing weight"),
-    value = c(nrow(p), nrow(g), uniqueN(g$cpr), nrow(eligible), nrow(a),
-              if (nrow(eligible)) nrow(a) / nrow(eligible) else NA_real_,
-              nrow(d), nrow(e), sum(audit$is_duplicate),
-              sum(is.na(g$HOEJDE_CM)), sum(is.na(g$VAEGT_GRAM)))
+  if (!is.null(measurement_audit)) {
+    audit <- data.table::as.data.table(measurement_audit)
+    stopifnot(nrow(audit) == nrow(m),
+              identical(audit$cpr, m$cpr),
+              identical(audit$DATE, m$DATE),
+              identical(audit$student_row_number, seq_len(nrow(m))))
+  }
+  if (!is.null(adult_selection_audit)) {
+    audit <- data.table::as.data.table(adult_selection_audit)
+    stopifnot(sum(audit$was_selected) == nrow(a),
+              all(a$cpr %in% audit$cpr))
+  }
+
+  registered <- data.table::uniqueN(m$cpr)
+  eligible_n <- if (is.null(adult_selection_audit)) NA_integer_ else
+    nrow(adult_selection_audit)
+  summary <- data.table::data.table(
+    measure = c("People", "Child measurement rows", "Children with measurements",
+                "Median measurements per measured child", "Smoking rows",
+                "Breastfeeding rows", "Age-25 eligible people",
+                "Age-25 selected people", "Age-25 selection fraction",
+                "Emigrations", "Deaths", "Duplicate childhood rows",
+                "Missing childhood height", "Missing childhood weight"),
+    value = c(nrow(p), nrow(m), registered,
+      if (registered) stats::median(m[, .N, by = cpr]$N) else NA_real_,
+      nrow(s), nrow(b), eligible_n, nrow(a),
+      if (!is.na(eligible_n) && eligible_n > 0) nrow(a)/eligible_n else NA_real_,
+      nrow(e), nrow(d),
+      if (!is.null(measurement_audit)) sum(measurement_audit$is_duplicate)
+        else sum(duplicated(m)),
+      sum(is.na(m$HOEJDE_CM)), sum(is.na(m$VAEGT_GRAM)))
   )
-  if (verbose) print(summary)
-  invisible(summary)
+  summary
 }
 
-write_child_register <- function(sim, directory = "data/synthetic",
-                                 include_instructor = TRUE,
-                                 instructor_directory = file.path(dirname(directory),
-                                                                  "instructor")) {
-  dir.create(directory, recursive = TRUE, showWarnings = FALSE)
-  student_names <- c("population", "child_measurements", "parental_education",
-                     "adult_weight", "emigrations", "deaths")
-  for (name in student_names) {
-    fwrite(sim[[name]], file.path(directory, paste0(name, ".csv")), na = "")
-    saveRDS(sim[[name]], file.path(directory, paste0(name, ".rds")))
-  }
-  if (isTRUE(include_instructor)) {
-    dir.create(instructor_directory, recursive = TRUE, showWarnings = FALSE)
-    for (name in c("teacher_truth", "teacher_clean_measurements",
-                   "teacher_record_audit")) {
-      saveRDS(sim[[name]], file.path(instructor_directory, paste0(name, ".rds")))
-    }
-    summary <- validate_child_register(sim, verbose = FALSE)
-    fwrite(summary, file.path(instructor_directory, "validation_summary.csv"))
-  }
-  invisible(file.path(directory, paste0(student_names, ".rds")))
+# CSV and RDS exports. This helper is optional; the same is implemented as a
+# file target in _targets.R. Instructor-only latent traits and audits should
+# NEVER be written to the student folder.
+write_simulated_dataset <- function(dataset, name,
+                                    output_directory = "data/students") {
+  dir.create(output_directory, showWarnings = FALSE, recursive = TRUE)
+  file_csv <- file.path(output_directory, paste0(name, ".csv"))
+  file_rds <- file.path(output_directory, paste0(name, ".rds"))
+  data.table::fwrite(dataset, file_csv, na = "")
+  saveRDS(dataset, file_rds)
+  c(file_csv, file_rds)
 }
