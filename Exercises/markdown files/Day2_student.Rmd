@@ -1,0 +1,92 @@
+---
+title: "Exercise 1 - From register data to Table 1"
+output: html_document
+---
+
+## Aim
+
+Create a study population from simulated Danish child health register data, define **time zero**, apply exclusion criteria, and describe the baseline population in **Table 1**.
+
+**Study population:** Children with a recorded height/weight examination at age 5 or 6 years, on or after 1 January 2012.
+
+**Time zero:** Date of the **first** such examination for each child.
+
+### 1. Read and inspect the data
+
+```{r setup, message=FALSE}
+library(data.table)
+library(Publish)
+
+tar_load(c(population,measurements,deaths,emigrations))
+
+# population   <- readRDS("data/population.rds")
+# measurements <- readRDS("data/students/child_measurements.rds")
+# deaths       <- readRDS("data/students/deaths.rds")
+# emigrations  <- readRDS("data/students/emigrations.rds")
+```
+
+**Your tasks:** Inspect the dimensions, variable types, and number of unique children. Is there one or more rows per `cpr`?
+
+```{r inspect}
+# Add your code here
+```
+
+### 2. Define time zero
+
+Start by selecting measurements at age 5-6 years from 2012 onward.
+
+```{r time-zero}
+baseline <- measurements[
+  ALDER_AAR %in% 5:6 & DATE >= as.Date("2012-01-01")
+]
+
+# TODO: Sort measurements by cpr and DATE.
+# TODO: Keep the first measurement per child.
+# TODO: Create a variable time_zero equal to DATE.
+```
+
+### 3. Apply exclusion criteria
+
+Link the baseline measurements to population characteristics. Decide which observations should be excluded, and record how many are removed at each step.
+
+```{r exclusions}
+cohort <- merge(
+  baseline,
+  population[, .(cpr, sex, region, birth_date)],
+  by = "cpr",
+  all.x = TRUE
+)
+
+# TODO: Exclude missing height or weight.
+# TODO: Exclude implausible anthropometric measurements.
+# TODO: Consider the dates of death and emigration relative to time zero.
+# TODO: Check that there is only one row per child.
+```
+
+### 4. Create variables for Table 1
+
+```{r variables}
+cohort[, bmi := (VAEGT_GRAM / 1000) / (HOEJDE_CM / 100)^2]
+
+# TODO: Calculate age at time zero in years, using birth_date.
+# TODO: Create factor variables for the categorical characteristics.
+# TODO: Consider whether BMI or the recorded childhood BMI category is appropriate.
+```
+
+### 5. Make Table 1
+
+Create a table of baseline characteristics, stratified by sex (or another grouping variable you choose). Use `Publish::utable()`.
+
+```{r table-1}
+# Example structure (complete once your cohort is ready):
+# tab1 <- Publish::utable(
+#   sex ~ age_years + Q(bmi) + region,
+#   data = cohort,
+#   compare.groups = FALSE
+# )
+# summary(tab1)
+```
+
+**Questions:** How many children are included? How many were excluded, and why? Are there any remaining implausible values? Is Table 1 based on one row per child?
+
+

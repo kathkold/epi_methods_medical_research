@@ -7,6 +7,8 @@
 
 library(targets)
 
+#setwd("C:/Users/KSOE0413/Documents/GitHub/epi_methods_medical_research/")
+
 tar_option_set(packages = "data.table", seed = 2026L)
 source("simulate_child_register.R")
 
