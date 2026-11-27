@@ -11,6 +11,8 @@ This is **one possible solution**, not the only valid set of exclusion criteria.
 library(data.table)
 library(Publish)
 
+#RET TIL CSV 
+
 population   <- as.data.table(readRDS("data/students/population.rds"))
 measurements <- as.data.table(readRDS("data/students/child_measurements.rds"))
 deaths       <- as.data.table(readRDS("data/students/deaths.rds"))

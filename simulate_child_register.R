@@ -793,6 +793,115 @@ simulate_adult_weight <- function(
   list(observed = public, selection_audit = teacher)
 }
 
+# --------------------- Hospital-recorded ADHD diagnoses ----------------------
+
+# Illustrative age/sex-specific *first recorded diagnosis* rates (per year).
+# The trend follows the general Danish pattern (higher rates in boys in
+# childhood, later recognition in girls, increasing ascertainment over time).
+# It is a teaching model, NOT a direct fit to Danish incidence microdata.
+.adhd_rate_at_age <- function(age, sex) {
+  knots <- c(0, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 21, 25, 30, 36)
+  male <- c(0, 0, .0002, .0010, .0030, .0060, .0085, .0095, .0085,
+            .0075, .0065, .0060, .0050, .0040, .0028, .0020)
+  female <- c(0, 0, .0001, .0003, .0010, .0020, .0034, .0044, .0060,
+              .0073, .0080, .0085, .0080, .0070, .0040, .0030)
+  ifelse(sex == "M",
+         stats::approx(knots, male, xout = age, rule = 2)$y,
+         stats::approx(knots, female, xout = age, rule = 2)$y)
+}
+
+# One row per first hospital/specialist-recorded diagnosis; NOT disease onset.
+# ICD-10 F90.0, F90.1, F90.8 and F98.8 are used in Danish register studies.
+# Medication-only ADHD cases are deliberately excluded from this definition.
+# A latent characteristic shared with BMI and healthcare-related ascertainment
+# introduces a modest noncausal childhood BMI/ADHD association for exercises.
+simulate_adhd <- function(
+    sample_size,
+    administrative_censoring = as.Date("2025-12-31"),
+    population,
+    latent_traits,
+    deaths,
+    emigrations,
+    first_registry_date = as.Date("2000-01-01"),
+    diagnosis_multiplier = 1,
+    seed = 109L) {
+
+  .assert_inputs(sample_size, administrative_censoring, population)
+  if (!inherits(first_registry_date, "Date") ||
+      length(first_registry_date) != 1L || is.na(first_registry_date) ||
+      first_registry_date > administrative_censoring) {
+    stop("first_registry_date must be a Date not after the study cutoff")
+  }
+  if (!is.numeric(diagnosis_multiplier) ||
+      length(diagnosis_multiplier) != 1L ||
+      !is.finite(diagnosis_multiplier) || diagnosis_multiplier < 0) {
+    stop("diagnosis_multiplier must be a nonnegative finite number")
+  }
+  set.seed(seed)
+  p <- .with_vitals(population, deaths, emigrations,
+                    administrative_censoring)
+  traits <- data.table::as.data.table(latent_traits)
+  required <- c("cpr", "bmi_stable_z", "socioeconomic_z", "healthcare_need")
+  if (!all(required %in% names(traits)) || anyDuplicated(traits$cpr)) {
+    stop("latent_traits is missing required unique identifiers/columns")
+  }
+  p <- merge(p, traits[, ..required], by = "cpr", all.x = TRUE,
+             sort = FALSE)
+  if (anyNA(p$bmi_stable_z) || anyNA(p$socioeconomic_z) ||
+      anyNA(p$healthcare_need)) {
+    stop("Every individual needs complete instructor-only latent traits")
+  }
+
+  # Stable individual diagnostic propensity, partially shared with traits
+  # determining BMI. These variables are never exported to students.
+  n <- nrow(p)
+  p[, log_adhd_multiplier :=
+      .24 * pmax(-3, pmin(3, bmi_stable_z)) +
+      .10 * pmax(-3, pmin(3, socioeconomic_z)) +
+      .14 * healthcare_need + stats::rnorm(n, sd = .42)]
+  p[, adhd_date := as.Date(NA)]
+
+  # Piecewise-exponential first-diagnosis hazard by integer age.
+  # Within every age-year, stop observing at death, emigration or cutoff.
+  # Delays are exponential so a shortened observation interval has a
+  # proportionally smaller probability of diagnosis, not the full-year risk.
+  for (age in 3:35) {
+    start <- pmax(p$birth_date + as.integer(round(age * 365.2425)),
+                  first_registry_date)
+    finish <- pmin(p$birth_date + as.integer(round((age + 1) * 365.2425)),
+                   p$last_possible_date)
+    eligible <- which(is.na(p$adhd_date) & start < finish)
+    if (!length(eligible)) next
+
+    cal_year <- as.integer(format(start[eligible], "%Y"))
+    calendar_factor <- pmin(1.4, pmax(.45, .45 + .036 * (cal_year - 2000)))
+    # Downscale illustrative curves to represent hospital-diagnosis-only
+    # ascertainment rather than hospital diagnoses plus medication records.
+    annual_hazard <- diagnosis_multiplier * .75 *
+      .adhd_rate_at_age(age, p$sex[eligible]) *
+      calendar_factor * exp(p$log_adhd_multiplier[eligible])
+
+    delay_days <- rep(Inf, length(eligible))
+    positive <- which(annual_hazard > 0)
+    if (length(positive)) {
+      delay_days[positive] <- stats::rexp(length(positive),
+                              rate = annual_hazard[positive] / 365.2425)
+    }
+    event <- which(delay_days < as.numeric(finish[eligible] - start[eligible]))
+    if (length(event)) {
+      p[eligible[event], adhd_date :=
+          start[eligible[event]] + as.integer(floor(delay_days[event]))]
+    }
+  }
+
+  out <- p[!is.na(adhd_date), .(cpr, adhd_date)]
+  # A compact, recognizable ICD-10 diagnosis register. One first event/person.
+  out[, icd10 := sample(c("F90.0", "F90.1", "F90.8", "F98.8"), .N,
+                        replace = TRUE, prob = c(.83, .04, .08, .05))]
+  data.table::setorder(out, cpr)
+  out
+}
+
 # ----------------------------- Linkage checks ------------------------------
 
 validate_simulated_data <- function(
@@ -800,7 +909,8 @@ validate_simulated_data <- function(
     emigrations, deaths,
     administrative_censoring = as.Date("2025-12-31"),
     measurement_audit = NULL,
-    adult_selection_audit = NULL) {
+    adult_selection_audit = NULL,
+    adhd = NULL) {
 
   p <- data.table::as.data.table(population)
   m <- data.table::as.data.table(child_measurements)
@@ -844,6 +954,14 @@ validate_simulated_data <- function(
   check_dates(s, "DATE")
   check_dates(b, "DATOSTOPPET", allow_birth_day = TRUE)
   check_dates(a, "measurement_date")
+  if (!is.null(adhd)) {
+    h <- data.table::as.data.table(adhd)
+    stopifnot(all(c("cpr", "adhd_date", "icd10") %in% names(h)),
+              !anyDuplicated(h$cpr), all(h$cpr %in% p$cpr),
+              all(h$icd10 %in% c("F90.0", "F90.1", "F90.8", "F98.8")))
+    check_dates(h, "adhd_date")
+    stopifnot(all(h$adhd_date >= as.Date("2000-01-01")))
+  }
   if (nrow(b)) {
     stopifnot(all(b$VARIGHED_DAGE >= 0), all(b$VARIGHED_DAGE <= 365),
               identical(as.integer(b$DATOSTOPPET - b$FOEDSELSDATO),
@@ -897,6 +1015,12 @@ validate_simulated_data <- function(
         else sum(duplicated(m)),
       sum(is.na(m$HOEJDE_CM)), sum(is.na(m$VAEGT_GRAM)))
   )
+  if (!is.null(adhd)) {
+    summary <- data.table::rbindlist(list(
+      summary,
+      data.table::data.table(measure = "ADHD first diagnoses", value = nrow(adhd))
+    ))
+  }
   summary
 }
 

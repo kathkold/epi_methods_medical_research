@@ -2,6 +2,14 @@
 title: "Exercise 1 - From register data to Table 1"
 output: html_document
 ---
+## Learning objectives
+
+.... FILL OUT.. 
+
+TO DO: Add more epidemiological reflection, not just r exercises
+
+
+
 
 ## Aim
 
@@ -25,7 +33,13 @@ tar_load(c(population,measurements,deaths,emigrations))
 # emigrations  <- readRDS("data/students/emigrations.rds")
 ```
 
-**Your tasks:** Inspect the dimensions, variable types, and number of unique children. Is there one or more rows per `cpr`?
+**Your tasks:** Inspect the dimensions, variable types, and number of unique children.
+
+
+START WITH THE ANSWERS - 
+
+
+Is there one or more rows per `cpr`?
 
 ```{r inspect}
 # Add your code here
@@ -44,6 +58,10 @@ baseline <- measurements[
 # TODO: Keep the first measurement per child.
 # TODO: Create a variable time_zero equal to DATE.
 ```
+
+
+
+
 
 ### 3. Apply exclusion criteria
 

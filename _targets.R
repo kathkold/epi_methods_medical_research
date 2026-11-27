@@ -4,10 +4,9 @@
 # targets::tar_read(validation)
 # All public teaching data are exported in data/students/.
 # Instructor-only traits/audits are exported in data/instructor/.
+#setwd("C:\\Users\\KSOE0413\\Documents\\GitHub\\epi_methods_medical_research")
 
 library(targets)
-
-#setwd("C:/Users/KSOE0413/Documents/GitHub/epi_methods_medical_research/")
 
 tar_option_set(packages = "data.table", seed = 2026L)
 source("simulate_child_register.R")
@@ -82,20 +81,29 @@ list(
   tar_target(adult_weight, adult_weight_result$observed),
   tar_target(adult_selection_audit, adult_weight_result$selection_audit),
 
+  # First hospital-recorded ADHD diagnosis. Uses shared latent characteristics
+  # but creates a separate sparse outcome register for students.
+  tar_target(adhd, simulate_adhd(
+    sample_size = sample_size, administrative_censoring = administrative_censoring,
+    population = population, latent_traits = latent_traits,
+    deaths = deaths, emigrations = emigrations, seed = 109L)),
+
   tar_target(validation, validate_simulated_data(
     population = population, child_measurements = child_measurements,
     smoking = smoking, breastfeeding = breastfeeding,
     adult_weight = adult_weight, deaths = deaths, emigrations = emigrations,
     administrative_censoring = administrative_censoring,
     measurement_audit = measurement_audit,
-    adult_selection_audit = adult_selection_audit)),
+    adult_selection_audit = adult_selection_audit,
+    adhd = adhd)),
 
   # Explicit file targets: only the generated CSV/RDS files are shared.
   tar_target(student_files, {
     datasets <- list(
       population = population, child_measurements = child_measurements,
       smoking = smoking, breastfeeding = breastfeeding,
-      adult_weight = adult_weight, deaths = deaths, emigrations = emigrations
+      adult_weight = adult_weight, deaths = deaths, emigrations = emigrations,
+      adhd = adhd
     )
     unlist(lapply(names(datasets), function(nm) {
       write_simulated_dataset(datasets[[nm]], nm, "data/students")
