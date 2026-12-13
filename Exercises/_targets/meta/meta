@@ -1,6 +1,0 @@
-name|type|data|command|depend|seed|path|time|size|bytes|format|repository|iteration|parent|children|seconds|warnings|error
-deaths|stem|63e3489dc66c103d|6af0c389a482d4a2|2c530c1562a7fbd1|1071825309||t20767.3247532725s|s1736b|1736|rds|local|vector|||1.157|pakke 'data.table' blev bygget under R version 4.5.2. pakke 'Publish' blev bygget under R version 4.5.1. pakke 'ggplot2' blev bygget under R version 4.5.2|
-emigrations|stem|aa10898f2144be43|0926f886c47740a7|2c530c1562a7fbd1|1164277041||t20767.3247539161s|s24284b|24284|rds|local|vector|||0||
-measurements|stem|319df534f373f9f1|0900d129ac0efbd4|2c530c1562a7fbd1|365448995||t20767.3247670613s|s2457635b|2457635|rds|local|vector|||0.219||
-population|stem|d69f20ea5a4bd6fb|be1c6d02ab47b827|2c530c1562a7fbd1|217663074||t20767.3247719203s|s468593b|468593|rds|local|vector|||0.063||
-exercise_Day2|stem|f922f38a644a9b9e|21b23f10d25d86ff|7d717e5f36beeaf8|-1813637574|markdown files/Day2_student.html*markdown files/Day2_student.Rmd|t20767.3248297504s|s629900b|629900|file|local|vector|||4.719||
