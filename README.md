@@ -21,6 +21,3 @@ From a terminal at the project root, the equivalent generation command is `Rscri
 
 Latent traits, audit tables and validation results are available through `targets::tar_read()` using the local `simulation/_targets` store. For example, read `measurement_audit` for the injected measurement errors or `adult_selection_audit` for the survey selection results. Git ignores the cache. For a manual run with only `data.table`, use `source("simulation/example_run.R")`.
 
-## Share the data on GitHub
-
-Copy the contents of [data/](data/) into a teaching repository, either at its root or in its own `data/` folder. The included [data dictionary](data/README.md) describes the columns, code values, units and linkage ID. Exercises can be added when their new structure is ready.
